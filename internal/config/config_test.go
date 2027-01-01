@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +148,56 @@ func TestParseDotEnvAndFloatValidation(t *testing.T) {
 		})); err == nil {
 			t.Fatalf("expected error for GLOBAL_RATE_PER_SEC=%q", bad)
 		}
+	}
+
+	bomParsed := parseDotEnv("\ufeffQUOTED=\"val # inside\" # trailing comment\nSINGLE='s # keep' # comment\nUNQUOTED=a#b # real comment\n")
+	if bomParsed["QUOTED"] != "val # inside" {
+		t.Fatalf("QUOTED = %q", bomParsed["QUOTED"])
+	}
+	if bomParsed["SINGLE"] != "s # keep" {
+		t.Fatalf("SINGLE = %q", bomParsed["SINGLE"])
+	}
+	if bomParsed["UNQUOTED"] != "a#b" {
+		t.Fatalf("UNQUOTED = %q", bomParsed["UNQUOTED"])
+	}
+
+	tok := "123456:SECRET_TOKEN_1234567890"
+	badPaths := []string{
+		"/wh/abcdefghijklmnopqrstuvwxyz?x=1",
+		"/wh/abcdefghijklmnopqrstuvwxyz#frag",
+		"/wh/../abcdefghijklmnopqrstuvwxyz",
+		"/wh/abcdefghijklmnopqrstuvwxyz%20extra",
+		"/wh/123456%3ASECRET_TOKEN_1234567890",
+	}
+	for _, wp := range badPaths {
+		if _, err := LoadFrom(envMap(map[string]string{
+			"BALE_BOT_TOKEN":   tok,
+			"UPDATE_MODE":      "webhook",
+			"WEBHOOK_BASE_URL": "https://bot.example.com",
+			"WEBHOOK_PATH":     wp,
+		})); err == nil {
+			t.Fatalf("expected error for WEBHOOK_PATH=%q", wp)
+		}
+	}
+	if _, err := LoadFrom(envMap(map[string]string{
+		"BALE_BOT_TOKEN":   tok,
+		"UPDATE_MODE":      "webhook",
+		"WEBHOOK_BASE_URL": "https://bot.example.com?foo=bar",
+	})); err == nil {
+		t.Fatalf("expected error for WEBHOOK_BASE_URL with query")
+	}
+
+	// Verify readDotEnv handles missing files and parses real files on disk.
+	dir := t.TempDir()
+	if m, err := readDotEnv(filepath.Join(dir, "missing.env")); err != nil || m != nil {
+		t.Fatalf("expected (nil, nil) for missing .env, got %v, %v", m, err)
+	}
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte("\ufeffBALE_BOT_TOKEN=\"123:FILE_TOK\"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	m, err := readDotEnv(envPath)
+	if err != nil || m["BALE_BOT_TOKEN"] != "123:FILE_TOK" {
+		t.Fatalf("readDotEnv failed: m=%v err=%v", m, err)
 	}
 }

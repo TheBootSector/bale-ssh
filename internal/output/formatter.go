@@ -10,8 +10,8 @@ import (
 const (
 	// MaxPageRunes leaves headroom for headers/footers under Bale's 4096-char cap.
 	MaxPageRunes = 3400
-	// MaxPageBytes guards against multibyte UTF-8 expansion.
-	MaxPageBytes = 3800
+	// MaxPageBytes guards against multibyte UTF-8 expansion and header overhead.
+	MaxPageBytes = 3600
 )
 
 // Paginated holds sanitized, page-split text safe for Bale's 4096-character limit.
@@ -37,7 +37,8 @@ func Paginate(raw string) Paginated {
 	}
 }
 
-// Clamp truncates a single formatted message safely beneath 4096 characters/bytes.
+// Clamp truncates a single formatted message safely beneath maxRunes and 4096 bytes,
+// closing an unclosed triple-backtick code fence if truncation cut one open.
 func Clamp(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		maxRunes = 4000
@@ -45,16 +46,43 @@ func Clamp(s string, maxRunes int) string {
 	if utf8.RuneCountInString(s) <= maxRunes && len(s) <= 4096 {
 		return s
 	}
+	const plainSuffix = "\n..."
+	const fenceSuffix = "\n...\n```"
+	maxBytes := 4096
+
 	runes := []rune(s)
-	if len(runes) > maxRunes {
-		runes = runes[:maxRunes]
+	suffix := plainSuffix
+	if maxRunes <= utf8.RuneCountInString(fenceSuffix) {
+		if len(runes) > maxRunes {
+			runes = runes[:maxRunes]
+		}
+		for len(string(runes)) > maxBytes && len(runes) > 0 {
+			runes = runes[:len(runes)-1]
+		}
+		return string(runes)
 	}
-	out := string(runes)
-	for len(out) > 4000 && len(runes) > 0 {
-		runes = runes[:len(runes)-1]
-		out = string(runes)
+
+	// Reserve room for fenceSuffix if needed, or plainSuffix otherwise.
+	for attempt := 0; attempt < 2; attempt++ {
+		sRunes := utf8.RuneCountInString(suffix)
+		limitRunes := maxRunes - sRunes
+		limitBytes := maxBytes - len(suffix)
+		trimmed := runes
+		if len(trimmed) > limitRunes {
+			trimmed = trimmed[:limitRunes]
+		}
+		out := string(trimmed)
+		for len(out) > limitBytes && len(trimmed) > 0 {
+			trimmed = trimmed[:len(trimmed)-1]
+			out = string(trimmed)
+		}
+		if strings.Count(out, "```")%2 == 1 && suffix != fenceSuffix {
+			suffix = fenceSuffix
+			continue
+		}
+		return out + suffix
 	}
-	return out + "\n..."
+	return ""
 }
 
 func splitPages(text string, maxRunes, maxBytes int) []string {

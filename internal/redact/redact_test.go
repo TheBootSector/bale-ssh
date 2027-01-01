@@ -29,12 +29,20 @@ func TestRedactSecrets(t *testing.T) {
 		{"google", "AIzaSyDummyKeyValue1234567890abcdefghij", "AIzaSyDummyKey"},
 		{"openai", "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz", "sk-proj-1234567890"},
 		{"bot token", "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		{"bot url token", "POST https://tapi.bale.ai/bot123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij/sendMessage", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
 		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "dozjgNryP4J3"},
 		{"bearer", "Authorization: Bearer supersecretvalue123", "supersecretvalue123"},
+		{"proxy auth", "Proxy-Authorization: Basic dXNlcjpwYXNzMTIz", "dXNlcjpwYXNzMTIz"},
+		{"x-api-key", "X-API-Key: my-header-secret-value", "my-header-secret-value"},
+		{"npm token", "npm_1234567890abcdefghijklmnopqrstuvwxyz", "npm_1234567890"},
+		{"hf token", "hf_abcdefghijklmnopqrstuvwxyz1234", "hf_abcdefgh"},
 		{"postgres url", "postgres://app:mySuperPass@db.internal:5432/prod", "mySuperPass"},
 		{"https url creds", "https://deploy:ultraSecret@example.com/api", "ultraSecret"},
 		{"sqlserver url", "sqlserver://sa:mssqlPass99@db.local:1433", "mssqlPass99"},
 		{"env password", "DB_PASSWORD=correcthorsebatterystaple", "correcthorsebatterystaple"},
+		{"env password with hash", "DB_PASSWORD=abc#trailingSecret # comment", "trailingSecret"},
+		{"quoted secret with hash", "APP_SECRET=\"abc#insideSecret\" # comment", "insideSecret"},
+		{"json secret", `  "api_key": "json#secretValue",`, "json#secretValue"},
 		{"export secret", "export APP_SECRET=\"topsecretvalue\"", "topsecretvalue"},
 		{"pem block", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1rZXktdjE="},
 		{"unclosed pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...", "MIIEowIBAAKCAQEA"},
@@ -63,24 +71,52 @@ func TestRedactPreservesHarmlessText(t *testing.T) {
 }
 
 func TestRedactEnvContent(t *testing.T) {
-	in := "# db config\nHOST=db.example.com\nPORT=5432\nEMPTY=\n"
+	in := "# db config\nHOST=db.example.com\nPASS=abc#secret # comment\nQUOTED=\"q#val\" # note\nPORT=5432\nEMPTY=\n"
 	out := RedactEnvContent(in)
-	if strings.Contains(out, "db.example.com") || strings.Contains(out, "5432") {
+	if strings.Contains(out, "db.example.com") || strings.Contains(out, "5432") ||
+		strings.Contains(out, "secret") || strings.Contains(out, "q#val") {
 		t.Fatalf("expected .env values masked, got %q", out)
 	}
-	if !strings.Contains(out, "HOST=[REDACTED]") || !strings.Contains(out, "PORT=[REDACTED]") || !strings.Contains(out, "EMPTY=") {
-		t.Fatalf("expected keys preserved, got %q", out)
+	if !strings.Contains(out, "HOST=[REDACTED]") || !strings.Contains(out, "PASS=[REDACTED] # comment") ||
+		!strings.Contains(out, `QUOTED="[REDACTED]" # note`) || !strings.Contains(out, "PORT=[REDACTED]") ||
+		!strings.Contains(out, "EMPTY=") {
+		t.Fatalf("expected keys and comments preserved, got %q", out)
+	}
+}
+
+func TestSanitizeTail(t *testing.T) {
+	prefix := strings.Repeat("log line ok\n", 1000)
+	tail := "DB_PASSWORD=tailsecret#123\ndone\n"
+	got := SanitizeTail(prefix+tail, 256)
+	if strings.Contains(got, "tailsecret") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("expected tail redacted, got %q", got)
+	}
+	if len(got) > 256 {
+		t.Fatalf("expected bounded tail output, got %d bytes", len(got))
+	}
+
+	pemRaw := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n" + strings.Repeat("AAAA\n", 2000)
+	pemGot := SanitizeTail(pemRaw, 256)
+	if strings.Contains(pemGot, "AAAA") || strings.Contains(pemGot, "MIIEow") || !strings.Contains(pemGot, "[REDACTED]") {
+		t.Fatalf("expected unclosed PEM spanning tail boundary redacted, got prefix %q", pemGot[:min(80, len(pemGot))])
+	}
+
+	oneLine := strings.Repeat("x", 1000) + " ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+	oneGot := SanitizeTail(oneLine, 128)
+	if strings.Contains(oneGot, "ghp_") || !strings.Contains(oneGot, "[REDACTED]") {
+		t.Fatalf("expected single-line tail fallback redacted")
 	}
 }
 
 func TestFilenameClassifiers(t *testing.T) {
-	if !IsEnvFilename("/app/.env") || !IsEnvFilename("/app/.env.production") || !IsEnvFilename("/app/prod.env") {
+	if !IsEnvFilename("/app/.env") || !IsEnvFilename("/app/.env~") || !IsEnvFilename("/app/.env.production") || !IsEnvFilename("/app/prod.env") {
 		t.Fatalf("expected .env filenames detected")
 	}
 	if IsEnvFilename("/app/environment.go") {
 		t.Fatalf("unexpected .env match")
 	}
 	if !IsPrivateKeyFilename("/root/.ssh/id_ed25519") || !IsPrivateKeyFilename("/root/.ssh/id_ed25519_sk") ||
+		!IsPrivateKeyFilename("/etc/ssh/ssh_host_ed25519_key") || !IsPrivateKeyFilename("/etc/ssh/ssh_host_rsa_key") ||
 		!IsPrivateKeyFilename("/etc/ssl/server.key") || !IsPrivateKeyFilename("cert.pem") ||
 		!IsPrivateKeyFilename("/root/.pgpass") || !IsPrivateKeyFilename("/etc/shadow") ||
 		!IsPrivateKeyFilename("/root/client.ovpn") || !IsPrivateKeyFilename("/home/u/.netrc") {

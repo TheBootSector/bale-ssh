@@ -73,6 +73,11 @@ func TestCheckAddr(t *testing.T) {
 		{"2001::1", true, true},
 		{"2002:7f00:1::1", true, true},
 		{"2002:a9fe:a9fe::1", true, true},
+		{"192.88.99.1", true, true},
+		{"::ffff:0:127.0.0.1", true, true},
+		{"fec0::1", true, true},
+		{"fe80::1%eth0", true, true},
+		{"::ffff:127.0.0.1%eth0", true, true},
 	}
 
 	for _, tc := range tests {
@@ -138,5 +143,13 @@ func TestDialerBlocksLoopbackDial(t *testing.T) {
 	}
 	if !errors.Is(err, ErrBlockedAddress) {
 		t.Fatalf("expected loopback dial blocked even with AllowPrivateLAN=true, got %v", err)
+	}
+	if _, err := d.ResolveAndValidate(context.Background(), ""); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("expected empty host blocked, got %v", err)
+	}
+	for _, badPort := range []string{"1.1.1.1:0", "1.1.1.1:65536", "1.1.1.1:abc"} {
+		if _, err := d.DialContext(context.Background(), "tcp", badPort); err == nil {
+			t.Fatalf("expected invalid port error for %q", badPort)
+		}
 	}
 }

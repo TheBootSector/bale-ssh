@@ -39,3 +39,25 @@ func TestPaginateSingleGiantUTF8Line(t *testing.T) {
 		}
 	}
 }
+
+func TestClampBudgetAndFenceClosing(t *testing.T) {
+	fenced := "header\n```\n" + strings.Repeat("x", 100) + "\n```"
+	got := Clamp(fenced, 40)
+	if utf8.RuneCountInString(got) > 40 {
+		t.Fatalf("Clamp exceeded maxRunes: %d > 40", utf8.RuneCountInString(got))
+	}
+	if strings.Count(got, "```")%2 != 0 {
+		t.Fatalf("expected balanced triple-backtick fences, got %q", got)
+	}
+
+	multibyte := strings.Repeat("سلام", 1500)
+	mbGot := Clamp(multibyte, 4000)
+	if len(mbGot) > 4096 || !utf8.ValidString(mbGot) {
+		t.Fatalf("multibyte Clamp failed: len=%d valid=%v", len(mbGot), utf8.ValidString(mbGot))
+	}
+
+	tiny := Clamp("abcdefghijkl", 5)
+	if utf8.RuneCountInString(tiny) != 5 {
+		t.Fatalf("tiny Clamp = %q", tiny)
+	}
+}

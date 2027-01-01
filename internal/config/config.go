@@ -90,6 +90,7 @@ func readDotEnv(filename string) (map[string]string, error) {
 }
 
 func parseDotEnv(content string) map[string]string {
+	content = strings.TrimPrefix(content, "\ufeff")
 	out := make(map[string]string)
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
@@ -105,13 +106,8 @@ func parseDotEnv(content string) map[string]string {
 		}
 		key := strings.TrimSpace(line[:eq])
 		val := strings.TrimSpace(line[eq+1:])
-		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
-			unq := val[1 : len(val)-1]
-			unq = strings.ReplaceAll(unq, `\"`, `"`)
-			unq = strings.ReplaceAll(unq, `\\`, `\`)
-			val = unq
-		} else if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
-			val = val[1 : len(val)-1]
+		if len(val) >= 1 && (val[0] == '"' || val[0] == '\'') {
+			val = parseQuotedDotEnvValue(val)
 		} else if idx := strings.Index(val, " #"); idx >= 0 {
 			val = strings.TrimSpace(val[:idx])
 		} else if idx := strings.Index(val, "\t#"); idx >= 0 {
@@ -122,6 +118,34 @@ func parseDotEnv(content string) map[string]string {
 		}
 	}
 	return out
+}
+
+func parseQuotedDotEnvValue(val string) string {
+	quote := val[0]
+	var b strings.Builder
+	for i := 1; i < len(val); i++ {
+		ch := val[i]
+		if quote == '"' && ch == '\\' && i+1 < len(val) {
+			i++
+			switch val[i] {
+			case '"', '\\':
+				b.WriteByte(val[i])
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(val[i])
+			}
+			continue
+		}
+		if ch == quote {
+			rest := strings.TrimSpace(val[i+1:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return b.String()
+			}
+			return val
+		}
+		b.WriteByte(ch)
+	}
+	return val
 }
 
 // LoadFrom reads configuration using the provided lookup function (useful for tests).
@@ -289,8 +313,8 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 
 	if cfg.UpdateMode == "webhook" {
 		wu, err := url.Parse(cfg.WebhookBaseURL)
-		if err != nil || wu.Scheme != "https" || wu.Host == "" {
-			return nil, errors.New("WEBHOOK_BASE_URL must be a valid https:// URL when UPDATE_MODE=webhook")
+		if err != nil || wu.Scheme != "https" || wu.Host == "" || wu.RawQuery != "" || wu.Fragment != "" {
+			return nil, errors.New("WEBHOOK_BASE_URL must be a valid https:// URL without query/fragment when UPDATE_MODE=webhook")
 		}
 		if cfg.WebhookPath == "" {
 			p, err := GenerateWebhookPath()
@@ -305,7 +329,17 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		if len(cfg.WebhookPath) < 24 {
 			return nil, errors.New("WEBHOOK_PATH must be at least 24 characters of high-entropy randomness")
 		}
-		if strings.Contains(cfg.WebhookPath, cfg.BotToken) {
+		if strings.ContainsAny(cfg.WebhookPath, "?# \t\r\n\\") || strings.Contains(cfg.WebhookPath, "..") {
+			return nil, errors.New("WEBHOOK_PATH contains disallowed characters")
+		}
+		unescapedPath, err := url.PathUnescape(cfg.WebhookPath)
+		if err != nil {
+			return nil, errors.New("WEBHOOK_PATH contains invalid percent-encoding")
+		}
+		if strings.ContainsAny(unescapedPath, "?# \t\r\n\\") || strings.Contains(unescapedPath, "..") || strings.ContainsRune(unescapedPath, 0) {
+			return nil, errors.New("WEBHOOK_PATH contains disallowed characters")
+		}
+		if strings.Contains(cfg.WebhookPath, cfg.BotToken) || strings.Contains(unescapedPath, cfg.BotToken) {
 			return nil, errors.New("WEBHOOK_PATH must not contain BALE_BOT_TOKEN")
 		}
 	}

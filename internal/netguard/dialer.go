@@ -15,22 +15,25 @@ var (
 	ErrBlockedAddress = errors.New("destination address is blocked by SSRF policy")
 
 	alwaysBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),      // "this network" / unspecified
-		netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT / shared address space (also Alibaba metadata 100.100.100.200)
-		netip.MustParsePrefix("127.0.0.0/8"),    // IPv4 loopback
-		netip.MustParsePrefix("169.254.0.0/16"), // IPv4 link-local / cloud metadata (169.254.169.254)
-		netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-		netip.MustParsePrefix("224.0.0.0/4"),    // IPv4 multicast
-		netip.MustParsePrefix("240.0.0.0/4"),    // IPv4 reserved
-		netip.MustParsePrefix("::/128"),         // IPv6 unspecified
-		netip.MustParsePrefix("::1/128"),        // IPv6 loopback
-		netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
-		netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix (can embed IPv4)
-		netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix (can embed IPv4)
-		netip.MustParsePrefix("2001::/32"),      // Teredo tunneling (can embed IPv4)
-		netip.MustParsePrefix("2002::/16"),      // 6to4 tunneling (can embed IPv4)
-		netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
-		netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
+		netip.MustParsePrefix("0.0.0.0/8"),       // "this network" / unspecified
+		netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / shared address space (also Alibaba metadata 100.100.100.200)
+		netip.MustParsePrefix("127.0.0.0/8"),     // IPv4 loopback
+		netip.MustParsePrefix("169.254.0.0/16"),  // IPv4 link-local / cloud metadata (169.254.169.254)
+		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+		netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 relay anycast (RFC 7526)
+		netip.MustParsePrefix("224.0.0.0/4"),     // IPv4 multicast
+		netip.MustParsePrefix("240.0.0.0/4"),     // IPv4 reserved
+		netip.MustParsePrefix("::/128"),          // IPv6 unspecified
+		netip.MustParsePrefix("::1/128"),         // IPv6 loopback
+		netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated IPv6 (RFC 2765)
+		netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (can embed IPv4)
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix (can embed IPv4)
+		netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (can embed IPv4)
+		netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling (can embed IPv4)
+		netip.MustParsePrefix("fe80::/10"),       // IPv6 link-local
+		netip.MustParsePrefix("fec0::/10"),       // deprecated IPv6 site-local (RFC 3879)
+		netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
 	}
 
 	privateLANPrefixes = []netip.Prefix{
