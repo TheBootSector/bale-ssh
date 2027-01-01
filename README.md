@@ -97,9 +97,16 @@ Full threat model and disclosure policy live in [SECURITY.md](SECURITY.md). Arch
   - [x] Typed Bale client (`PROXY_URL`, `429` cooldown queue, Long Polling + Webhook)
   - [x] Multi-tenant SSH/SFTP engine (anti-SSRF dialer, `Ed25519` key onboarding, per-user TOFU `known_hosts`, RE2 redactor)
   - [x] Inline file browser with pagination, sorting, and 4,096-char output manager
-- **Phase 3 — Interactive Terminal & Encrypted Relay**
-  - [ ] Optional Bale Mini App (`xterm.js` + `wss://`, authenticated via `Bale.WebApp.initData` HMAC-SHA256) for full TUI apps (`vim`, `htop`)
-  - [ ] Application-layer encrypted Bale relay (`AES-256-GCM`) for JSON / LLM function-calling transport
+- **Phase 3 — Interactive Terminal & Encrypted Relay** *(implemented; live channel probe pending)*
+  - [x] Optional Bale Mini App (`xterm.js` vendored locally + zero-dep `wss://`, authenticated via `Bale.WebApp.initData` HMAC-SHA256) for full TUI apps (`vim`, `htop`)
+  - [x] Application-layer encrypted Bale relay (`AES-256-GCM` + `HKDF-SHA256` directional subkeys, chunking, anti-replay, JSON / LLM function-calling RPC) — see [docs/relay-protocol.md](docs/relay-protocol.md)
+
+## Phase 3 Features (Optional)
+
+Both Phase 3 features are disabled by default so Phase 2 deployments stay unchanged. Configure them in `.env` (see `.env.example`):
+
+- **Interactive Terminal Mini App (`/terminal`):** Set `MINIAPP_ENABLED=true` and `MINIAPP_URL=https://bot.example.com/terminal/` behind your TLS reverse proxy. `xterm.js` and `@xterm/addon-fit` are vendored inside the binary (`go:embed`) so restricted/offline networks never hit external CDNs. Authentication happens strictly in the first WebSocket JSON frame (never in URL query strings) with constant-time HMAC-SHA256 verification of `Bale.WebApp.initData`, `auth_date` freshness checks, and strict `Origin` matching.
+- **Encrypted Relay (`BSSH1`):** Set `RELAY_ENABLED=true`, a 32-byte `RELAY_PSK_BASE64`, `RELAY_CHAT_ID`, and `RELAY_OWNER_USER_ID`. `ssh.exec` stays disabled unless `RELAY_ALLOW_EXEC=true`. All relay calls pass through the same `sshx.Manager` SSRF, TOFU, private-key blocking, and RE2 redaction safeguards.
 
 ## Contributing & License
 
