@@ -203,7 +203,24 @@ func TestManagerTOFUExecRedactionQuotaAndZeroing(t *testing.T) {
 		t.Fatalf("expected truncated <=1024 output, got truncated=%v len=%d", floodRes.Truncated, len(floodRes.Output))
 	}
 
-	// 7. Disconnect frees quota slot.
+	// 7. PrepareExec prevents concurrent launch and honors cancel before ExecPrepared starts.
+	cmdCtx, release, err := sess.PrepareExec(context.Background(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("PrepareExec failed: %v", err)
+	}
+	if _, _, err := sess.PrepareExec(context.Background(), 5*time.Second); !errors.Is(err, ErrCommandRunning) {
+		t.Fatalf("expected ErrCommandRunning while slot reserved, got %v", err)
+	}
+	if !sess.CancelRunning() {
+		t.Fatalf("expected CancelRunning to cancel reserved exec")
+	}
+	cancelRes, err := mgr.ExecPrepared(cmdCtx, 42, sess.ID, "echo should-not-run", nil)
+	release()
+	if err != nil || !cancelRes.Canceled || cancelRes.ExitCode != 130 {
+		t.Fatalf("expected canceled result before SSH start, got res=%+v err=%v", cancelRes, err)
+	}
+
+	// 8. Disconnect frees quota slot.
 	if err := mgr.Disconnect(42, sess.ID); err != nil {
 		t.Fatalf("Disconnect failed: %v", err)
 	}

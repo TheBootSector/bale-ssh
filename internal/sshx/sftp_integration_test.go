@@ -84,4 +84,22 @@ func TestListDirectorySortPaginateAndTokens(t *testing.T) {
 	if ps.Entries[2].Name != "large.log" || ps.Entries[3].Name != "mid.conf" || ps.Entries[4].Name != "small.txt" {
 		t.Fatalf("expected size-descending files after dirs, got %+v", ps.Entries)
 	}
+
+	// Verify StatFile and oversized ReadFile short-circuiting.
+	sess := &Session{sftpClient: client, Browser: state}
+	info, err := sess.StatFile("/app/large.log")
+	if err != nil || info.Size() != 500 {
+		t.Fatalf("StatFile unexpected: info=%v err=%v", info, err)
+	}
+	if _, err := sess.StatFile("/app"); err == nil {
+		t.Fatalf("expected StatFile to reject directory")
+	}
+	data, size, truncated, err := sess.ReadFile("/app/large.log", 100)
+	if err != nil || !truncated || size != 500 || data != nil {
+		t.Fatalf("expected oversized ReadFile short-circuit (nil, 500, true, nil), got len=%d size=%d trunc=%v err=%v", len(data), size, truncated, err)
+	}
+	data, size, truncated, err = sess.ReadFile("/app/small.txt", 100)
+	if err != nil || truncated || size != 2 || string(data) != "hi" {
+		t.Fatalf("expected small ReadFile 'hi', got %q size=%d trunc=%v err=%v", data, size, truncated, err)
+	}
 }

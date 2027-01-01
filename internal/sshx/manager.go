@@ -186,7 +186,29 @@ func (s *Session) ListDir(dir string, page, pageSize int) (*DirPage, error) {
 	return res, nil
 }
 
+// StatFile returns remote file metadata over SFTP without opening or reading file contents.
+func (s *Session) StatFile(remotePath string) (os.FileInfo, error) {
+	s.mu.Lock()
+	sc := s.sftpClient
+	s.lastActive = time.Now()
+	s.mu.Unlock()
+
+	if sc == nil {
+		return nil, errors.New("SFTP subsystem is not available on this server")
+	}
+	info, err := sc.Stat(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("selected path is a directory")
+	}
+	return info, nil
+}
+
 // ReadFile reads up to maxBytes from a remote file via SFTP.
+// If the file's size already exceeds maxBytes, it returns (nil, info.Size(), true, nil)
+// without opening or buffering the file contents.
 func (s *Session) ReadFile(remotePath string, maxBytes int64) ([]byte, int64, bool, error) {
 	s.mu.Lock()
 	sc := s.sftpClient
@@ -202,6 +224,9 @@ func (s *Session) ReadFile(remotePath string, maxBytes int64) ([]byte, int64, bo
 	}
 	if info.IsDir() {
 		return nil, 0, false, errors.New("selected path is a directory")
+	}
+	if info.Size() > maxBytes {
+		return nil, info.Size(), true, nil
 	}
 	f, err := sc.Open(remotePath)
 	if err != nil {
@@ -635,9 +660,65 @@ func (m *Manager) Disconnect(userID int64, sessionID string) error {
 	return nil
 }
 
+// PrepareExec atomically reserves the session's execution slot so concurrent
+// callers cannot collide while UI cards are sent/edited, and returns a cancellable
+// context plus a release function that must be called once the command finishes.
+func (s *Session) PrepareExec(parent context.Context, cmdTimeout time.Duration) (context.Context, func(), error) {
+	if cmdTimeout <= 0 {
+		cmdTimeout = 60 * time.Second
+	}
+	s.mu.Lock()
+	if s.closed || s.client == nil {
+		s.mu.Unlock()
+		return nil, func() {}, ErrSessionNotFound
+	}
+	if s.execRunning {
+		s.mu.Unlock()
+		return nil, func() {}, ErrCommandRunning
+	}
+	cmdCtx, cancel := context.WithTimeout(parent, cmdTimeout)
+	s.execRunning = true
+	s.cancelCmd = cancel
+	s.lastActive = time.Now()
+	s.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			cancel()
+			s.mu.Lock()
+			s.execRunning = false
+			s.cancelCmd = nil
+			s.lastActive = time.Now()
+			s.mu.Unlock()
+		})
+	}
+	return cmdCtx, release, nil
+}
+
+// CmdTimeout returns the configured per-command timeout.
+func (m *Manager) CmdTimeout() time.Duration {
+	return m.cfg.CmdTimeout
+}
+
 // Exec runs a command on the session with output cap, timeout, ANSI stripping,
 // and RE2 secret redaction applied to both live snapshots and final output.
 func (m *Manager) Exec(ctx context.Context, userID int64, sessionID, command string, onSnapshot func(string)) (*ExecResult, error) {
+	s, err := m.GetSession(userID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	cmdCtx, release, err := s.PrepareExec(ctx, m.cfg.CmdTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return m.ExecPrepared(cmdCtx, userID, sessionID, command, onSnapshot)
+}
+
+// ExecPrepared executes command using a context already reserved by Session.PrepareExec.
+// Callers remain responsible for invoking the release function returned by PrepareExec.
+func (m *Manager) ExecPrepared(cmdCtx context.Context, userID int64, sessionID, command string, onSnapshot func(string)) (*ExecResult, error) {
 	s, err := m.GetSession(userID, sessionID)
 	if err != nil {
 		return nil, err
@@ -648,28 +729,20 @@ func (m *Manager) Exec(ctx context.Context, userID int64, sessionID, command str
 		s.mu.Unlock()
 		return nil, ErrSessionNotFound
 	}
-	if s.execRunning {
-		s.mu.Unlock()
-		return nil, ErrCommandRunning
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, m.cfg.CmdTimeout)
-	s.execRunning = true
-	s.cancelCmd = cancel
-	s.lastActive = time.Now()
 	client := s.client
 	cwd := s.cwd
 	s.mu.Unlock()
 
-	defer func() {
-		cancel()
-		s.mu.Lock()
-		s.execRunning = false
-		s.cancelCmd = nil
-		s.lastActive = time.Now()
-		s.mu.Unlock()
-	}()
-
 	start := time.Now()
+	if cmdCtx.Err() != nil {
+		return &ExecResult{
+			Command:  command,
+			ExitCode: 130,
+			Duration: time.Since(start),
+			Canceled: true,
+			CWD:      cwd,
+		}, nil
+	}
 	trimmed := strings.TrimSpace(command)
 
 	// Fast-path simple standalone cd so the inline SFTP browser stays synced.
@@ -723,6 +796,7 @@ func (m *Manager) Exec(ctx context.Context, userID int64, sessionID, command str
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()
 
+	lastLen := 0
 	lastSnap := ""
 loop:
 	for {
@@ -737,6 +811,11 @@ loop:
 			break loop
 		case <-ticker.C:
 			if onSnapshot != nil {
+				curLen := buf.Len()
+				if curLen == lastLen {
+					continue
+				}
+				lastLen = curLen
 				cur := redact.Sanitize(buf.String())
 				if cur != lastSnap {
 					lastSnap = cur
@@ -786,7 +865,7 @@ func resolveRemoteCD(ctx context.Context, client *ssh.Client, cwd, target string
 	var cmd string
 	if target == "~" || strings.HasPrefix(target, "~/") {
 		rest := strings.TrimPrefix(target, "~")
-		cmd = fmt.Sprintf("cd %s && pwd", "$HOME"+shellQuote(rest))
+		cmd = fmt.Sprintf("cd \"$HOME\"%s && pwd", shellQuote(rest))
 	} else {
 		cmd = fmt.Sprintf("cd %s && cd %s && pwd", shellQuote(cwd), shellQuote(target))
 	}
@@ -853,6 +932,12 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	}
 	b.buf.Write(p)
 	return origLen, nil
+}
+
+func (b *cappedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
 }
 
 func (b *cappedBuffer) String() string {
