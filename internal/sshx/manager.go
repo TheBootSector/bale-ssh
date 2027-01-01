@@ -95,6 +95,7 @@ type Session struct {
 	execRunning   bool
 	cancelCmd     context.CancelFunc
 	signerCleanup func()
+	ptys          map[*PTYSession]struct{}
 }
 
 // Target returns user@host:port.
@@ -289,6 +290,11 @@ func (s *Session) close() {
 	sc := s.sftpClient
 	cl := s.client
 	cleanup := s.signerCleanup
+	var ptys []*PTYSession
+	for p := range s.ptys {
+		ptys = append(ptys, p)
+	}
+	s.ptys = nil
 	s.sftpClient = nil
 	s.client = nil
 	s.cancelCmd = nil
@@ -297,6 +303,9 @@ func (s *Session) close() {
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, p := range ptys {
+		_ = p.Close()
 	}
 	if sc != nil {
 		_ = sc.Close()
