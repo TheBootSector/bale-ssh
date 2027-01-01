@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>bale-ssh Terminal</title>
+  <!-- Load Bale Mini App SDK before application scripts -->
+  <script src="https://tapi.bale.ai/miniapp.js"></script>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+        <h1 class="title">bale-ssh</h1>
+        <span class="target" id="session-target">Connecting…</span>
+      </div>
+      <div class="header-actions">
+        <label class="visually-hidden" for="session-select">SSH Session</label>
+        <select id="session-select" class="session-select" hidden></select>
+        <button type="button" id="reconnect-btn" class="ctrl-btn" aria-label="Reconnect terminal">Reconnect</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="alert" hidden></div>
+    <div id="live-status" class="visually-hidden" aria-live="polite"></div>
+
+    <main class="terminal-wrap" aria-label="Interactive SSH terminal">
+      <div id="terminal" class="terminal-host"></div>
+    </main>
+
+    <nav class="keybar" aria-label="Terminal shortcut keys">
+      <button type="button" class="key-btn" data-seq="&#x1b;">Esc</button>
+      <button type="button" class="key-btn" data-seq="&#x09;">Tab</button>
+      <button type="button" class="key-btn" id="ctrl-btn" aria-pressed="false">Ctrl</button>
+      <button type="button" class="key-btn" data-seq="&#x03;" aria-label="Control C">^C</button>
+      <button type="button" class="key-btn" data-seq="&#x04;" aria-label="Control D">^D</button>
+      <button type="button" class="key-btn" data-seq="&#x1b;[A" aria-label="Arrow Up">&#x2191;</button>
+      <button type="button" class="key-btn" data-seq="&#x1b;[B" aria-label="Arrow Down">&#x2193;</button>
+      <button type="button" class="key-btn" data-seq="&#x1b;[D" aria-label="Arrow Left">&#x2190;</button>
+      <button type="button" class="key-btn" data-seq="&#x1b;[C" aria-label="Arrow Right">&#x2192;</button>
+      <button type="button" class="key-btn" data-seq="|" aria-label="Pipe">|</button>
+      <button type="button" class="key-btn" data-seq="/" aria-label="Slash">/</button>
+      <button type="button" class="key-btn" data-seq="~" aria-label="Tilde">~</button>
+    </nav>
+  </div>
+
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
