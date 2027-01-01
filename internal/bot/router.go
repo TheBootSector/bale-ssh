@@ -20,6 +20,7 @@ import (
 	"github.com/TheBootSector/bale-ssh/internal/config"
 	"github.com/TheBootSector/bale-ssh/internal/output"
 	"github.com/TheBootSector/bale-ssh/internal/redact"
+	"github.com/TheBootSector/bale-ssh/internal/relay"
 	"github.com/TheBootSector/bale-ssh/internal/sshx"
 	"golang.org/x/crypto/ssh"
 )
@@ -111,6 +112,7 @@ type Bot struct {
 	api     API
 	queue   *bale.Queue
 	sshMgr  *sshx.Manager
+	relay   *relay.Handler
 	logger  *slog.Logger
 	baseCtx context.Context
 	cancel  context.CancelFunc
@@ -154,6 +156,18 @@ func (b *Bot) Shutdown() {
 	b.stateMu.Unlock()
 }
 
+// SetRelay attaches an optional AES-256-GCM encrypted relay handler.
+func (b *Bot) SetRelay(r *relay.Handler) {
+	b.relay = r
+}
+
+func (b *Bot) miniAppLaunchURL() string {
+	if b.cfg == nil || !b.cfg.MiniAppEnabled || b.cfg.MiniAppURL == "" {
+		return ""
+	}
+	return b.cfg.MiniAppURL
+}
+
 // HandleUpdate processes a single incoming Bale Update.
 func (b *Bot) HandleUpdate(ctx context.Context, upd bale.Update) {
 	b.reapExpiredStates()
@@ -161,6 +175,10 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd bale.Update) {
 	switch {
 	case upd.CallbackQuery != nil:
 		b.handleCallback(ctx, upd.CallbackQuery)
+	case upd.ChannelPost != nil:
+		if b.relay != nil && b.relay.HandlesChat(upd.ChannelPost.Chat.ID) {
+			b.relay.HandleMessage(ctx, upd.ChannelPost)
+		}
 	case upd.Message != nil:
 		b.handleMessage(ctx, upd.Message)
 	}
@@ -278,6 +296,12 @@ func (b *Bot) handleMessage(ctx context.Context, msg *bale.Message) {
 
 	text := strings.TrimSpace(msg.Text)
 
+	// Intercept encrypted relay frames before command routing when relay is configured on this chat.
+	if b.relay != nil && b.relay.HandlesChat(chatID) && relay.IsRelayFrame(text) {
+		b.relay.HandleMessage(ctx, msg)
+		return
+	}
+
 	// Handle slash commands first regardless of current prompt step.
 	if strings.HasPrefix(text, "/") {
 		cmd, arg := splitCommand(text)
@@ -353,7 +377,20 @@ func (b *Bot) handleCommand(ctx context.Context, userID, chatID, msgID int64, cm
 		text, markup := welcomeView()
 		_, _ = b.send(ctx, userID, chatID, text, markup)
 	case "/help":
-		_, _ = b.send(ctx, userID, chatID, helpText(), nil)
+		_, _ = b.send(ctx, userID, chatID, helpText(b.miniAppLaunchURL() != ""), nil)
+	case "/terminal":
+		launchURL := b.miniAppLaunchURL()
+		if launchURL == "" {
+			_, _ = b.send(ctx, userID, chatID, "Interactive Mini App terminal is not enabled on this gateway.", nil)
+			return
+		}
+		sess, err := b.sshMgr.ActiveSession(userID)
+		if err != nil {
+			_, _ = b.send(ctx, userID, chatID, "No active SSH session. Use /connect first.", nil)
+			return
+		}
+		text, markup := terminalView(sess, launchURL)
+		_, _ = b.send(ctx, userID, chatID, text, markup)
 	case "/keygen":
 		k, created, err := b.sshMgr.KeyVault.GetOrCreate(userID)
 		if err != nil {
@@ -724,7 +761,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 		b.answerCB(ctx, cb.ID, "", false)
 	case data == "help":
 		b.answerCB(ctx, cb.ID, "", false)
-		_, _ = b.send(ctx, userID, chatID, helpText(), nil)
+		_, _ = b.send(ctx, userID, chatID, helpText(b.miniAppLaunchURL() != ""), nil)
 	case data == "kgen":
 		b.answerCB(ctx, cb.ID, "", false)
 		k, created, err := b.sshMgr.KeyVault.GetOrCreate(userID)
@@ -1251,7 +1288,7 @@ func (b *Bot) showBrowser(ctx context.Context, userID, chatID int64, sess *sshx.
 		_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("*Connected* to %s\n(SFTP browser unavailable: %s)\nSend a command to run it.", inlineCode(sess.Target()), redact.Sanitize(err.Error())), nil)
 		return
 	}
-	text, markup := browserView(sess, dirPage)
+	text, markup := browserView(sess, dirPage, b.miniAppLaunchURL())
 	sent, err := b.send(ctx, userID, chatID, text, markup)
 	if err == nil && sent != nil {
 		sess.SetCardMessageID(sent.MessageID)
@@ -1268,7 +1305,7 @@ func (b *Bot) editBrowser(ctx context.Context, userID, chatID, msgID int64, sess
 		})
 		return
 	}
-	text, markup := browserView(sess, dirPage)
+	text, markup := browserView(sess, dirPage, b.miniAppLaunchURL())
 	newID, err := b.editOrSend(ctx, userID, chatID, msgID, text, markup)
 	if err == nil && newID > 0 {
 		sess.SetCardMessageID(newID)

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -32,21 +33,67 @@ func welcomeView() (string, *bale.InlineKeyboardMarkup) {
 	return text, markup
 }
 
-func helpText() string {
-	return strings.Join([]string{
+func helpText(miniAppEnabled bool) string {
+	lines := []string{
 		"*bale-ssh Commands*",
 		"",
 		"/connect [user@host[:port]] — Start an SSH/SFTP session",
 		"/keygen — Generate or view your RAM-only Ed25519 public key",
 		"/keyclear — Wipe your RAM-only Ed25519 key immediately",
 		"/files — Open the inline SFTP file browser",
+	}
+	if miniAppEnabled {
+		lines = append(lines, "/terminal — Open the interactive Mini App terminal (vim, htop)")
+	}
+	lines = append(lines,
 		"/sessions — List or switch active sessions",
 		"/forgethost host[:port] — Remove a pinned TOFU host key",
 		"/cancel — Cancel a prompt or running command",
 		"/disconnect [id] — Close session and wipe RAM credentials",
 		"",
 		"While connected, send any plain text message to run a command in the session's current directory.",
+	)
+	return strings.Join(lines, "\n")
+}
+
+func miniAppSessionURL(baseURL, sessionID string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	q := u.Query()
+	if sessionID != "" {
+		q.Set("sid", sessionID)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func terminalView(sess *sshx.Session, miniAppURL string) (string, *bale.InlineKeyboardMarkup) {
+	text := strings.Join([]string{
+		"*Interactive Terminal*",
+		"",
+		"Session: #" + sess.ID + " " + inlineCode(truncateLabel(sess.Target(), 120)),
+		"Directory: " + inlineCode(truncateLabel(sess.CWD(), 120)),
+		"",
+		"Tap below to launch the xterm.js Mini App over wss:// authenticated with your Bale session.",
 	}, "\n")
+	markup := &bale.InlineKeyboardMarkup{
+		InlineKeyboard: [][]bale.InlineKeyboardButton{
+			{
+				{
+					Text:   "Open Interactive Terminal",
+					WebApp: &bale.WebAppInfo{URL: miniAppSessionURL(miniAppURL, sess.ID)},
+					Style:  "primary",
+				},
+			},
+			{
+				{Text: "Files", CallbackData: sessCB(sess.ID, "back")},
+				{Text: "Disconnect", CallbackData: sessCB(sess.ID, "disc"), Style: "danger"},
+			},
+		},
+	}
+	return text, markup
 }
 
 func keygenView(k *sshx.EphemeralKey, created bool) (string, *bale.InlineKeyboardMarkup) {
@@ -131,7 +178,7 @@ func sessCB(sessionID, action string) string {
 	return "s:" + sessionID + ":" + action
 }
 
-func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKeyboardMarkup) {
+func browserView(sess *sshx.Session, page *sshx.DirPage, miniAppURL string) (string, *bale.InlineKeyboardMarkup) {
 	header := fmt.Sprintf("*Connected* — %s (%d items · %s)\n%s · %s",
 		inlineCode(truncateLabel(page.Dir, 120)), page.TotalItems, page.Sort.Label(), inlineCode(truncateLabel(sess.Target(), 120)), sess.AuthMethod)
 	if page.TotalItems == 0 {
@@ -194,6 +241,15 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 	}
 
 	// Session action row.
+	if miniAppURL != "" {
+		rows = append(rows, []bale.InlineKeyboardButton{
+			{
+				Text:   "Interactive Terminal",
+				WebApp: &bale.WebAppInfo{URL: miniAppSessionURL(miniAppURL, sess.ID)},
+				Style:  "primary",
+			},
+		})
+	}
 	rows = append(rows, []bale.InlineKeyboardButton{
 		{Text: "Upload Here", CallbackData: sessCB(sess.ID, "upl"), Style: "primary"},
 		{Text: "Sessions", CallbackData: "slist"},
