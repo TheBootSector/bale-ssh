@@ -32,9 +32,11 @@ type ResponseParameters struct {
 
 // Update represents an incoming update from getUpdates or webhook delivery.
 type Update struct {
-	UpdateID      int64          `json:"update_id"`
-	Message       *Message       `json:"message,omitempty"`
-	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+	UpdateID          int64          `json:"update_id"`
+	Message           *Message       `json:"message,omitempty"`
+	ChannelPost       *Message       `json:"channel_post,omitempty"`
+	EditedChannelPost *Message       `json:"edited_channel_post,omitempty"`
+	CallbackQuery     *CallbackQuery `json:"callback_query,omitempty"`
 }
 
 // User represents a Bale user. ID is int64 because Bale IDs can exceed 32-bit int.
@@ -95,11 +97,17 @@ type CopyTextButton struct {
 	Text string `json:"text"`
 }
 
+// WebAppInfo describes a Bale Mini App opened from an inline keyboard button.
+type WebAppInfo struct {
+	URL string `json:"url"`
+}
+
 // InlineKeyboardButton represents a single button inside an inline keyboard.
 type InlineKeyboardButton struct {
 	Text         string          `json:"text"`
 	CallbackData string          `json:"callback_data,omitempty"`
 	URL          string          `json:"url,omitempty"`
+	WebApp       *WebAppInfo     `json:"web_app,omitempty"`
 	CopyText     *CopyTextButton `json:"copy_text,omitempty"`
 	Style        string          `json:"style,omitempty"` // optional: "primary", "success", "danger"
 }

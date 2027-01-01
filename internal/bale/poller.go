@@ -9,10 +9,11 @@ import (
 
 // Poller runs Long Polling against Bale's getUpdates endpoint.
 type Poller struct {
-	client  *Client
-	handler func(context.Context, Update)
-	logger  *slog.Logger
-	offset  int64
+	client         *Client
+	handler        func(context.Context, Update)
+	logger         *slog.Logger
+	offset         int64
+	allowedUpdates []string
 }
 
 // NewPoller constructs a Poller.
@@ -21,10 +22,19 @@ func NewPoller(client *Client, logger *slog.Logger, handler func(context.Context
 		logger = slog.Default()
 	}
 	return &Poller{
-		client:  client,
-		handler: handler,
-		logger:  logger,
+		client:         client,
+		handler:        handler,
+		logger:         logger,
+		allowedUpdates: []string{"message", "callback_query"},
 	}
+}
+
+// SetAllowedUpdates configures the update types requested from getUpdates.
+func (p *Poller) SetAllowedUpdates(updates []string) {
+	if len(updates) == 0 {
+		return
+	}
+	p.allowedUpdates = append([]string(nil), updates...)
 }
 
 // Run polls until ctx is cancelled.
@@ -41,7 +51,7 @@ func (p *Poller) Run(ctx context.Context) error {
 			Offset:         p.offset,
 			Limit:          50,
 			Timeout:        30,
-			AllowedUpdates: []string{"message", "callback_query"},
+			AllowedUpdates: p.allowedUpdates,
 		})
 		if err != nil {
 			if ctx.Err() != nil {

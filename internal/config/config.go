@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,23 +16,31 @@ import (
 )
 
 const (
-	DefaultAPIBase       = "https://tapi.bale.ai"
-	DefaultUpdateMode    = "polling"
-	DefaultListenAddr    = ":8443"
-	DefaultMaxPerUser    = 2
-	DefaultMaxTotal      = 100
-	DefaultIdleTimeout   = 15 * time.Minute
-	DefaultConnectTimout = 15 * time.Second
-	DefaultCmdTimeout    = 60 * time.Second
-	DefaultMaxOutput     = 1 << 20  // 1 MiB
-	DefaultMaxUpload     = 20 << 20 // 20 MiB
-	DefaultMaxDownload   = 20 << 20 // 20 MiB
-	DefaultMaxKeyUpload  = 64 << 10 // 64 KiB
-	DefaultEditDebounce  = 1200 * time.Millisecond
-	DefaultGlobalRate    = 20.0
-	DefaultPerUserRate   = 1.0
-	DefaultPerUserBurst  = 3
-	MinEditDebounce      = 1200 * time.Millisecond
+	DefaultAPIBase            = "https://tapi.bale.ai"
+	DefaultUpdateMode         = "polling"
+	DefaultListenAddr         = ":8443"
+	DefaultMaxPerUser         = 2
+	DefaultMaxTotal           = 100
+	DefaultIdleTimeout        = 15 * time.Minute
+	DefaultConnectTimout      = 15 * time.Second
+	DefaultCmdTimeout         = 60 * time.Second
+	DefaultMaxOutput          = 1 << 20  // 1 MiB
+	DefaultMaxUpload          = 20 << 20 // 20 MiB
+	DefaultMaxDownload        = 20 << 20 // 20 MiB
+	DefaultMaxKeyUpload       = 64 << 10 // 64 KiB
+	DefaultEditDebounce       = 1200 * time.Millisecond
+	DefaultGlobalRate         = 20.0
+	DefaultPerUserRate        = 1.0
+	DefaultPerUserBurst       = 3
+	MinEditDebounce           = 1200 * time.Millisecond
+	DefaultMiniAppListenAddr  = ":8080"
+	DefaultMiniAppBasePath    = "/terminal"
+	DefaultMiniAppMaxAge      = 15 * time.Minute
+	DefaultMiniAppMaxPTYUser  = 1
+	DefaultMiniAppMaxTotalPTY = 50
+	DefaultRelayKeyID         = "k1"
+	DefaultRelayMaxSkew       = 2 * time.Minute
+	DefaultRelayReplayWindow  = 1024
 )
 
 // Config holds runtime configuration for the bale-ssh gateway.
@@ -60,6 +69,34 @@ type Config struct {
 	PerUserBurst      int
 	KnownHostsFile    string
 	ForceIPv4         bool
+
+	// Phase 3: Optional Bale Mini App interactive terminal (xterm.js + wss://).
+	MiniAppEnabled        bool
+	MiniAppURL            string
+	MiniAppBasePath       string
+	MiniAppListenAddr     string
+	MiniAppInitDataMaxAge time.Duration
+	MiniAppMaxPTYPerUser  int
+	MiniAppMaxTotalPTY    int
+
+	// Phase 3: Optional application-layer encrypted Bale relay (AES-256-GCM).
+	RelayEnabled      bool
+	RelayPSK          []byte
+	RelayKeyID        string
+	RelayChatID       int64
+	RelayOwnerUserID  int64
+	RelayMaxSkew      time.Duration
+	RelayReplayWindow int
+	RelayAllowExec    bool
+}
+
+// WipeSecrets zeroes sensitive RAM-only configuration secrets such as RelayPSK.
+func (c *Config) WipeSecrets() {
+	if c == nil || len(c.RelayPSK) == 0 {
+		return
+	}
+	clear(c.RelayPSK)
+	c.RelayPSK = nil
 }
 
 // Load loads an optional .env file (without overriding existing environment variables),
@@ -174,30 +211,39 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 	}
 
 	cfg := &Config{
-		BotToken:          token,
-		APIBase:           apiBase,
-		UpdateMode:        mode,
-		WebhookBaseURL:    strings.TrimRight(get("WEBHOOK_BASE_URL", ""), "/"),
-		WebhookListenAddr: get("WEBHOOK_LISTEN_ADDR", DefaultListenAddr),
-		WebhookPath:       get("WEBHOOK_PATH", ""),
-		ProxyURL:          get("PROXY_URL", ""),
-		AllowPrivateLAN:   false,
-		AllowedUserIDs:    make(map[int64]struct{}),
-		MaxSessionsUser:   DefaultMaxPerUser,
-		MaxTotalSessions:  DefaultMaxTotal,
-		IdleTimeout:       DefaultIdleTimeout,
-		ConnectTimeout:    DefaultConnectTimout,
-		CmdTimeout:        DefaultCmdTimeout,
-		MaxOutputBytes:    DefaultMaxOutput,
-		MaxUploadBytes:    DefaultMaxUpload,
-		MaxDownloadBytes:  DefaultMaxDownload,
-		MaxKeyUploadBytes: DefaultMaxKeyUpload,
-		EditDebounce:      DefaultEditDebounce,
-		GlobalRatePerSec:  DefaultGlobalRate,
-		PerUserRatePerSec: DefaultPerUserRate,
-		PerUserBurst:      DefaultPerUserBurst,
-		KnownHostsFile:    get("KNOWN_HOSTS_FILE", ""),
-		ForceIPv4:         true,
+		BotToken:              token,
+		APIBase:               apiBase,
+		UpdateMode:            mode,
+		WebhookBaseURL:        strings.TrimRight(get("WEBHOOK_BASE_URL", ""), "/"),
+		WebhookListenAddr:     get("WEBHOOK_LISTEN_ADDR", DefaultListenAddr),
+		WebhookPath:           get("WEBHOOK_PATH", ""),
+		ProxyURL:              get("PROXY_URL", ""),
+		AllowPrivateLAN:       false,
+		AllowedUserIDs:        make(map[int64]struct{}),
+		MaxSessionsUser:       DefaultMaxPerUser,
+		MaxTotalSessions:      DefaultMaxTotal,
+		IdleTimeout:           DefaultIdleTimeout,
+		ConnectTimeout:        DefaultConnectTimout,
+		CmdTimeout:            DefaultCmdTimeout,
+		MaxOutputBytes:        DefaultMaxOutput,
+		MaxUploadBytes:        DefaultMaxUpload,
+		MaxDownloadBytes:      DefaultMaxDownload,
+		MaxKeyUploadBytes:     DefaultMaxKeyUpload,
+		EditDebounce:          DefaultEditDebounce,
+		GlobalRatePerSec:      DefaultGlobalRate,
+		PerUserRatePerSec:     DefaultPerUserRate,
+		PerUserBurst:          DefaultPerUserBurst,
+		KnownHostsFile:        get("KNOWN_HOSTS_FILE", ""),
+		ForceIPv4:             true,
+		MiniAppBasePath:       get("MINIAPP_BASE_PATH", DefaultMiniAppBasePath),
+		MiniAppListenAddr:     get("MINIAPP_LISTEN_ADDR", DefaultMiniAppListenAddr),
+		MiniAppURL:            strings.TrimRight(get("MINIAPP_URL", ""), "/"),
+		MiniAppInitDataMaxAge: DefaultMiniAppMaxAge,
+		MiniAppMaxPTYPerUser:  DefaultMiniAppMaxPTYUser,
+		MiniAppMaxTotalPTY:    DefaultMiniAppMaxTotalPTY,
+		RelayKeyID:            get("RELAY_KEY_ID", DefaultRelayKeyID),
+		RelayMaxSkew:          DefaultRelayMaxSkew,
+		RelayReplayWindow:     DefaultRelayReplayWindow,
 	}
 
 	if cfg.ProxyURL != "" {
@@ -344,7 +390,142 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		}
 	}
 
+	if err := loadPhase3Config(cfg, get); err != nil {
+		cfg.WipeSecrets()
+		return nil, err
+	}
+
 	return cfg, nil
+}
+
+func loadPhase3Config(cfg *Config, get func(string, string) string) error {
+	if v := get("MINIAPP_ENABLED", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid MINIAPP_ENABLED: %w", err)
+		}
+		cfg.MiniAppEnabled = b
+	}
+	if v, err := parseDuration(get("MINIAPP_INITDATA_MAX_AGE", ""), DefaultMiniAppMaxAge, "MINIAPP_INITDATA_MAX_AGE"); err != nil {
+		return err
+	} else {
+		cfg.MiniAppInitDataMaxAge = v
+	}
+	if v, err := parsePosInt(get("MINIAPP_MAX_PTY_PER_USER", ""), DefaultMiniAppMaxPTYUser, "MINIAPP_MAX_PTY_PER_USER"); err != nil {
+		return err
+	} else {
+		cfg.MiniAppMaxPTYPerUser = v
+	}
+	if v, err := parsePosInt(get("MINIAPP_MAX_TOTAL_PTY", ""), DefaultMiniAppMaxTotalPTY, "MINIAPP_MAX_TOTAL_PTY"); err != nil {
+		return err
+	} else {
+		cfg.MiniAppMaxTotalPTY = v
+	}
+
+	if cfg.MiniAppEnabled {
+		if cfg.MiniAppURL == "" {
+			return errors.New("MINIAPP_URL is required when MINIAPP_ENABLED=true")
+		}
+		mu, err := url.Parse(cfg.MiniAppURL)
+		if err != nil || mu.Scheme != "https" || mu.Host == "" || mu.RawQuery != "" || mu.Fragment != "" {
+			return errors.New("MINIAPP_URL must be a valid https:// URL without query/fragment when MINIAPP_ENABLED=true")
+		}
+		bp := strings.TrimSpace(cfg.MiniAppBasePath)
+		if bp == "" {
+			bp = DefaultMiniAppBasePath
+		}
+		if !strings.HasPrefix(bp, "/") {
+			bp = "/" + bp
+		}
+		bp = strings.TrimRight(bp, "/")
+		if bp == "" {
+			bp = "/"
+		}
+		if strings.ContainsAny(bp, "?# \t\r\n\\") || strings.Contains(bp, "..") {
+			return errors.New("MINIAPP_BASE_PATH contains disallowed characters")
+		}
+		cfg.MiniAppBasePath = bp
+		if cfg.MiniAppListenAddr == "" {
+			return errors.New("MINIAPP_LISTEN_ADDR cannot be empty when MINIAPP_ENABLED=true")
+		}
+	}
+
+	if v := get("RELAY_ENABLED", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid RELAY_ENABLED: %w", err)
+		}
+		cfg.RelayEnabled = b
+	}
+	if v := get("RELAY_ALLOW_EXEC", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid RELAY_ALLOW_EXEC: %w", err)
+		}
+		cfg.RelayAllowExec = b
+	}
+	if v, err := parseDuration(get("RELAY_MAX_SKEW", ""), DefaultRelayMaxSkew, "RELAY_MAX_SKEW"); err != nil {
+		return err
+	} else {
+		cfg.RelayMaxSkew = v
+	}
+	if v, err := parsePosInt(get("RELAY_REPLAY_WINDOW", ""), DefaultRelayReplayWindow, "RELAY_REPLAY_WINDOW"); err != nil {
+		return err
+	} else {
+		cfg.RelayReplayWindow = v
+	}
+
+	if cfg.RelayEnabled {
+		rawPSK := get("RELAY_PSK_BASE64", "")
+		if rawPSK == "" {
+			return errors.New("RELAY_PSK_BASE64 is required when RELAY_ENABLED=true")
+		}
+		psk, err := decodePSK32(rawPSK)
+		if err != nil {
+			return fmt.Errorf("invalid RELAY_PSK_BASE64: %w", err)
+		}
+		cfg.RelayPSK = psk
+
+		if cfg.RelayKeyID == "" || len(cfg.RelayKeyID) > 32 || strings.ContainsAny(cfg.RelayKeyID, "| \t\r\n") {
+			return errors.New("RELAY_KEY_ID must be 1-32 non-whitespace characters without '|'")
+		}
+		rawChat := get("RELAY_CHAT_ID", "")
+		chatID, err := strconv.ParseInt(rawChat, 10, 64)
+		if err != nil || chatID == 0 {
+			return errors.New("RELAY_CHAT_ID must be a non-zero int64 when RELAY_ENABLED=true")
+		}
+		cfg.RelayChatID = chatID
+
+		rawOwner := get("RELAY_OWNER_USER_ID", "")
+		ownerID, err := strconv.ParseInt(rawOwner, 10, 64)
+		if err != nil || ownerID <= 0 {
+			return errors.New("RELAY_OWNER_USER_ID must be a positive int64 when RELAY_ENABLED=true")
+		}
+		if !cfg.IsUserAllowed(ownerID) {
+			return errors.New("RELAY_OWNER_USER_ID must be permitted by ALLOWED_USER_IDS")
+		}
+		cfg.RelayOwnerUserID = ownerID
+	}
+
+	return nil
+}
+
+func decodePSK32(raw string) ([]byte, error) {
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(raw)
+		if err != nil {
+			decoded, err = base64.RawURLEncoding.DecodeString(raw)
+			if err != nil {
+				return nil, errors.New("must be valid base64 encoding of 32 bytes")
+			}
+		}
+	}
+	if len(decoded) != 32 {
+		clear(decoded)
+		return nil, fmt.Errorf("must decode to exactly 32 bytes (got %d)", len(decoded))
+	}
+	return decoded, nil
 }
 
 // IsUserAllowed returns true when no allowlist is configured or userID is listed.
