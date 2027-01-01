@@ -1,53 +1,89 @@
-# 🔐 Bale-SSH (`bale-ssh`)
+<p align="center">
+  <img src="assets/banner.jpg" alt="bale-ssh — Multi-tenant SSH gateway for Bale Messenger" width="100%" />
+</p>
 
-> **دروازه‌ی عمومی و چندکاربره‌ی SSH و فایل‌منیجر تعاملی داخل پیام‌رسان بله — بدون نیاز به نصب هیچی روی سرور شما**
-> *Multi-Tenant Public SSH Gateway & Interactive Inline File Manager for Bale Messenger — by [TheBootSector](https://github.com/TheBootSector)*
+<p align="center">
+  <strong>SSH and SFTP into any Linux server straight from Bale Messenger. No agent on your server.</strong>
+</p>
+
+<p align="center">
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.24%2B-0D1117?style=flat&logo=go&logoColor=10B981&labelColor=161B22" alt="Go 1.24+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D1117?style=flat&labelColor=161B22&color=10B981" alt="MIT License"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Model-Zero--Agent-0D1117?style=flat&labelColor=161B22&color=30363D" alt="Zero-Agent"></a>
+  <a href="README.fa.md"><img src="https://img.shields.io/badge/Docs-%D9%81%D8%A7%D8%B1%D8%B3%DB%8C-0D1117?style=flat&labelColor=161B22&color=10B981" alt="نسخه فارسی"></a>
+</p>
+
+<p align="center">
+  <a href="#architecture">Architecture</a> &middot;
+  <a href="#how-it-works">How it works</a> &middot;
+  <a href="#security-model">Security</a> &middot;
+  <a href="#roadmap">Roadmap</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 ---
 
-## 🎯 معرفی پروژه (Overview)
+`bale-ssh` is an open-source, multi-tenant SSH gateway built for [Bale Messenger](https://bale.ai) by [TheBootSector](https://github.com/TheBootSector). Point it at any Linux host (`host:port`), run commands, and browse or transfer files via SFTP right inside chat — without installing an agent on the target machine.
 
-**Bale-SSH** یک ربات متن‌باز و چندکاربره (Multi-Tenant) بر بستر API رسمی پیام‌رسان بله (`tapi.bale.ai`) است که به **هر کاربری** اجازه می‌دهد بدون نصب هیچ ایجنت یا ابزار اضافه‌ای روی سرور خودش، مستقیماً از داخل محیط بله به هر سرور لینوکسی (`IP:Port`) وصل شود، دستور اجرا کند و فایل‌هایش را مدیریت کند.
+Run it as a shared public gateway or self-host the single static Go binary on your own VPS.
 
-این سرویس به‌صورت یک **Gateway مرکزی** (توسط تیم TheBootSector) اجرا می‌شود و هم‌زمان کاملاً متن‌باز و **قابل Self-Host** است تا هرکس مایل بود نمونه‌ی اختصاصی خودش را بالا بیاورد.
+## Architecture
 
-## ✨ ویژگی‌های کلیدی (Core Goals & Features)
+<p align="center">
+  <img src="assets/architecture.jpg" alt="bale-ssh Gateway Architecture" width="100%" />
+</p>
 
-- **چندکاربره و بدون نصب روی سرور مقصد (Zero-Agent Multi-Tenant):** کاربران فقط وارد ربات می‌شوند، مشخصات سرور خود را وارد می‌کنند و مستقیم سشن SSH/SFTP می‌گیرند.
-- **اتصال بدون ارسال پسورد در چت (Ed25519 Key Auth):** ربات برای هر کاربر یک کلید `Ed25519` تولید می‌کند و با دکمه‌ی `copy_text` دستور افزودن کلید عمومی به `~/.ssh/authorized_keys` را می‌دهد؛ هیچ پسورد یا کلید خصوصی‌ای در تاریخچه چت بله نمی‌ماند و کاربر هر لحظه می‌تواند دسترسی را لغو کند.
-- **سشن‌های کاملاً موقت در RAM (Ephemeral Zero-Persistence):** در حالت اتصال سریع، اطلاعات احراز هویت و سشن‌ها صرفاً در حافظه رم نگه‌داری می‌شوند، هرگز روی دیسک ذخیره نمی‌شوند و با `/disconnect` یا تایم‌اوت بیکاری (۱۰ تا ۱۵ دقیقه) از حافظه پاک می‌شوند.
-- **فایل‌منیجر شیشه‌ای تعاملی (Interactive Inline File Browser):** پیمایش پوشه‌ها، دانلود و آپلود فایل از طریق SFTP (مطابق سقف ۲۰MB دانلود / ۵۰MB آپلود بله)، **صفحه‌بندی (Pagination)** و **مرتب‌سازی (Sort)** با توکن‌های کوتاه امن (زیر ۶۴ بایت `callback_data`).
-- **مدیریت هوشمند سقف ۴۰۹۶ کاراکتر و چت تمیز:** پاک‌سازی ANSI، استریم کنترل‌شده با `editMessageText` (با Debounce ۱.۲ تا ۱.۵ ثانیه)، صفحه‌بندی خروجی‌های بلند + ارسال خودکار فایل `.log`، و حذف Best-Effort پیام‌های دستور کاربر (`deleteMessage`) برای تمیز ماندن چت.
-- **ایزوله‌سازی کامل کاربران و محافظت SSRF:** مسدودسازی کامل IPهای داخلی و متادیتای کلود پس از DNS Resolution، سهمیه‌ی سشن و صف خروجی مجزا برای هر `user_id`، و تأیید اثر انگشت `known_hosts` (TOFU با SHA256) به‌ازای هر کاربر.
+Bale's Bot API (`tapi.bale.ai`) imposes strict constraints that break naive Telegram bot ports: `parse_mode` is ignored, `callback_data` is capped at 64 bytes, messages cap at 4,096 characters, and `setWebhook` has no secret-token header. `bale-ssh` is engineered around those limits from the ground up:
 
-## 🗺️ نقشه راه (Roadmap)
+- **Thin native Bale client:** Custom `net/http` wrapper with per-user rate-limit queues, `429 retry_after` backoff, IPv4/HTTP 1.1 transport tuning, and native `PROXY_URL` (`socks5://` / `http://`) support for restricted networks.
+- **Inline SFTP file browser:** Directory navigation, upload/download, sorting, and pagination using compact session-scoped opaque tokens (`cd:3`, `dl:7`, `pg:2`) that never exceed the 64-byte callback cap.
+- **4,096-char output pipeline:** Strips ANSI escape sequences, debounces `editMessageText` updates (`>= 1.2s`), paginates long outputs, and attaches full `.log` files automatically via `sendDocument`.
+- **Clean chat state:** Updates the active session card in place and performs best-effort `deleteMessage` cleanup on transient command messages.
 
-- **فاز ۱ — معماری، مدل تهدید و تست زنده‌ی API بله (فاز فعلی):**
-  - [x] طراحی معماری Multi-Tenant Gateway، مدل تهدید امنیتی و استانداردهای کدنویسی
-  - [ ] تست زنده‌ی ۴ مورد کلیدی بله (`deleteMessage` روی پیام کاربر، رندر کدبلاک Markdown، سقف دکمه‌های شیشه‌ای، و رفتار کانال برای فاز ۳)
-- **فاز ۲ — هسته‌ی MVP چندکاربره (Go Single Binary):**
-  - [ ] کلاینت تایپ‌شده‌ی Go برای `tapi.bale.ai` با صف Rate-Limit مجزا برای هر کاربر، مدیریت `429 retry_after` و پشتیبانی `PROXY_URL`
-  - [ ] موتور SSH/SFTP چندکاربره با Dialer ضد-SSRF، احراز هویت کلید `Ed25519`، سشن موقت در RAM، و `known_hosts` جداگانه برای هر کاربر
-  - [ ] فایل‌منیجر شیشه‌ای (صفحه‌بندی، سورت، آپلود/دانلود SFTP) + فیلتر RE2 برای سانسور اسرار خروجی
-- **فاز ۳ — مینی‌اپ ترمینال و رله‌ی رمزنگاری‌شده:**
-  - [ ] مینی‌اپ اختیاری بله (`xterm.js` + `wss://`) با احراز هویت `Bale.WebApp.initData` (HMAC-SHA256) برای ورود امن HTTPS و اجرای ابزارهای TUI (`vim`، `htop`)
-  - [ ] پروتکل رله‌ی رمزنگاری‌شده (`AES-256-GCM`) برای انتقال امن پیام‌های JSON / LLM Function Calling روی بستر بله
+## How it works
 
-## 🛡️ امنیت و مدل تهدید (Security & Threat Model)
+```text
+/connect root@185.x.x.x:22
 
-> **شفافیت مرز اعتماد:** در مدل عمومی (Hosted)، ترافیک از دو نقطه عبور می‌کند: سرورهای بله (بدون E2EE) و سرور Gateway. به همین دلیل ارسال پسورد/کلید خصوصی در چت توصیه نمی‌شود و دو راهکار اصلی یعنی **کلید عمومی `Ed25519` قابل لغو** و **Self-Host کردن کل پروژه** به‌عنوان استاندارد امنیتی پیش‌بینی شده‌اند.
+  Host fingerprint (first connect):
+  SHA256:9xK2p...8mQz   [ Trust & Connect ]  [ Cancel ]
 
-- **ضد-SSRF سخت‌گیرانه:** مسدودسازی `127.0.0.0/8`، رنج‌های RFC1918 (`10.0.0.0/8`، `172.16.0.0/12`، `192.168.0.0/16`)، `169.254.169.254` و `::1` در لایه‌ی Dialer پس از Resolve شدن DNS.
-- **ایزوله‌سازی Multi-Tenant:** سقف سشن هم‌زمان، تایم‌اوت خودکار، و صف ارسال مجزا به‌ازای هر `user_id` (`int64`) برای جلوگیری از DoS و قفل‌شدن Rate Limit بله برای سایر کاربران.
-- **تأیید کلید میزبان (Per-User TOFU):** استفاده‌ی اجباری از `golang.org/x/crypto/ssh/knownhosts` با نمایش اثر انگشت SHA256 و ممنوعیت کامل `InsecureIgnoreHostKey`.
-- **سانسور خودکار اسرار (Pre-Send RE2 Redactor):** ماسک‌کردن کلیدهای AWS، توکن‌های گیتهاب، بلاک‌های `PRIVATE KEY`، JWT و مقادیر `.env` پیش از ارسال خروجی به بله.
+  Connected — /var/www/app (12 items · sorted by name)
+  [ app/ ]  [ config/ ]  [ docker-compose.yml ]  [ .env (redacted) ]
+  [ Up ]  [ Sort: Name ]  [ Upload Here ]  [ Next 1/2 ]  [ Disconnect ]
+```
 
-جزئیات بیشتر در [`SECURITY.md`](SECURITY.md) و دستورالعمل توسعه در [`AGENTS.md`](AGENTS.md).
+Instead of typing your server password into a non-E2EE chat, `bale-ssh` can generate a per-user `Ed25519` public key and hand you a one-tap `copy_text` snippet for `~/.ssh/authorized_keys`. Revoking access later takes one line.
 
-## 🤝 مشارکت و مالکیت (Team & Collaboration)
+## Security model
 
-توسعه‌یافته به‌صورت متن‌باز در اورگانیزیشن **[TheBootSector](https://github.com/TheBootSector)**.
+> **Trust boundary:** On a hosted gateway, traffic passes through both Bale's servers (no E2EE on Bot API) and the gateway host. Never paste sensitive credentials into chat. Use `Ed25519` key auth or self-host the binary for high-sensitivity infrastructure.
 
-## 📄 مجوز (License)
+| Layer | Enforcement |
+| :--- | :--- |
+| **SSRF protection** | Custom `net.Dialer` resolves DNS first and blocks loopback, RFC1918 private subnets, and `169.254.169.254` metadata IPs. |
+| **Credential lifecycle** | Ephemeral RAM-only sessions; credentials are never written to disk or logs and are zeroed on `/disconnect` or idle timeout. |
+| **Host verification** | Per-user TOFU `known_hosts` pinning with SHA256 confirmation; `ssh.InsecureIgnoreHostKey()` is strictly forbidden. |
+| **Output redaction** | Linear-time Go RE2 scanner masks AWS keys, GitHub tokens, PEM private keys, JWTs, and `.env` secrets before calling `tapi.bale.ai`. |
+| **Tenant isolation** | Per-`user_id` (`int64`) session quotas, private-chat-only guard, and isolated send queues so one noisy command never stalls other users. |
 
-این پروژه تحت مجوز **MIT** منتشر شده است — فایل [`LICENSE`](LICENSE) را ببینید.
+Full threat model and disclosure policy live in [SECURITY.md](SECURITY.md). Architecture invariants for contributors and coding agents live in [AGENTS.md](AGENTS.md).
+
+## Roadmap
+
+- **Phase 1 — Spec & Live API Verification** *(current)*
+  - [x] Multi-tenant architecture, threat model, and repository baseline
+  - [ ] Live probes against `tapi.bale.ai` (`deleteMessage` on user messages, monospace rendering, inline button caps, channel relay behavior)
+- **Phase 2 — Core Gateway MVP (Go)**
+  - [ ] Typed Bale client (`PROXY_URL`, `429` cooldown queue, Long Polling + Webhook)
+  - [ ] Multi-tenant SSH/SFTP engine (anti-SSRF dialer, `Ed25519` key onboarding, per-user TOFU `known_hosts`, RE2 redactor)
+  - [ ] Inline file browser with pagination, sorting, and 4,096-char output manager
+- **Phase 3 — Interactive Terminal & Encrypted Relay**
+  - [ ] Optional Bale Mini App (`xterm.js` + `wss://`, authenticated via `Bale.WebApp.initData` HMAC-SHA256) for full TUI apps (`vim`, `htop`)
+  - [ ] Application-layer encrypted Bale relay (`AES-256-GCM`) for JSON / LLM function-calling transport
+
+## Contributing & License
+
+Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR.
+
+Released under the [MIT License](LICENSE). Built by [TheBootSector](https://github.com/TheBootSector).
