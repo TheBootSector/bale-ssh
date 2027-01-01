@@ -66,6 +66,13 @@ func TestCheckAddr(t *testing.T) {
 		{"224.0.0.1", false, true},
 		{"ff02::1", false, true},
 		{"255.255.255.255", false, true},
+		// IPv6 transition mechanisms that can embed IPv4 loopback/metadata
+		{"64:ff9b::7f00:1", false, true},
+		{"64:ff9b::a9fe:a9fe", true, true},
+		{"64:ff9b:1::1", true, true},
+		{"2001::1", true, true},
+		{"2002:7f00:1::1", true, true},
+		{"2002:a9fe:a9fe::1", true, true},
 	}
 
 	for _, tc := range tests {

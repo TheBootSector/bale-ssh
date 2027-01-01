@@ -14,9 +14,9 @@ var (
 	ansiCSIRe    = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 	ansiSingleRe = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 
-	// Closed and unclosed (truncated) PEM private key blocks.
-	pemClosedRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	pemUnclosedRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
+	// Closed and unclosed (truncated) PEM/PGP private key blocks.
+	pemClosedRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemUnclosedRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*$`)
 
 	// Common cloud, VCS, SaaS, AI, and messaging tokens.
 	awsAccessKeyRe = regexp.MustCompile(`\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b`)
@@ -32,8 +32,9 @@ var (
 	// HTTP Authorization header credentials.
 	authHeaderRe = regexp.MustCompile(`(?i)\b(authorization[ \t]*:[ \t]*(?:bearer|basic|token)[ \t]+)([^\s'",;]+)`)
 
-	// Database / broker / transfer URLs with embedded credentials.
-	urlCredsRe = regexp.MustCompile(`(?i)\b((?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|ftp|sftp)://[^:/@\s]+:)([^@\s]+)(@)`)
+	// Database / broker / transfer / HTTP URLs with embedded credentials.
+	urlCredsRe     = regexp.MustCompile(`(?i)\b((?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|ftp|sftp)://[^:/@\s]+:)([^@\s]+)(@)`)
+	httpURLCredsRe = regexp.MustCompile(`(?i)\b((?:https?|smtps?|ldaps?)://[^:/@\s]+:)([^/@\s]+)(@)`)
 
 	// .env / config key-value assignments containing sensitive key names.
 	envSecretRe = regexp.MustCompile(`(?im)^([ \t]*(?:export[ \t]+)?[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_SECRET|AUTH_KEY|DB_PASS|CREDENTIALS?)[A-Za-z0-9_]*[ \t]*[:=][ \t]*)([^\r\n#]+)`)
@@ -69,6 +70,7 @@ func Redact(s string) string {
 	s = pemClosedRe.ReplaceAllString(s, "-----BEGIN PRIVATE KEY-----\n"+placeholder+"\n-----END PRIVATE KEY-----")
 	s = pemUnclosedRe.ReplaceAllString(s, "-----BEGIN PRIVATE KEY-----\n"+placeholder)
 	s = urlCredsRe.ReplaceAllString(s, "${1}"+placeholder+"${3}")
+	s = httpURLCredsRe.ReplaceAllString(s, "${1}"+placeholder+"${3}")
 	s = authHeaderRe.ReplaceAllString(s, "${1}"+placeholder)
 	s = awsSecretRe.ReplaceAllString(s, "${1}${2}"+placeholder)
 	s = awsAccessKeyRe.ReplaceAllString(s, placeholder)
@@ -123,16 +125,17 @@ func IsEnvFilename(p string) bool {
 	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
 }
 
-// IsPrivateKeyFilename reports whether a file path looks like a private key or keystore.
+// IsPrivateKeyFilename reports whether a file path looks like a private key, keystore, or credential file.
 func IsPrivateKeyFilename(p string) bool {
 	base := strings.ToLower(path.Base(p))
 	switch base {
-	case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss", "authorized_keys_priv":
+	case "id_rsa", "id_ed25519", "id_ed25519_sk", "id_ecdsa", "id_ecdsa_sk", "id_dsa", "id_xmss",
+		"authorized_keys_priv", "shadow", "gshadow", ".pgpass", ".netrc", ".htpasswd":
 		return true
 	}
 	ext := path.Ext(base)
 	switch ext {
-	case ".pem", ".key", ".p12", ".pfx", ".jks", ".ppk":
+	case ".pem", ".key", ".p12", ".pfx", ".pkcs12", ".jks", ".ppk", ".kdbx", ".ovpn":
 		return true
 	}
 	return false

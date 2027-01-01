@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -60,9 +62,66 @@ type Config struct {
 	ForceIPv4         bool
 }
 
-// Load reads configuration from environment variables and validates invariants.
+// Load loads an optional .env file (without overriding existing environment variables),
+// reads configuration from the environment, and validates invariants.
 func Load() (*Config, error) {
-	return LoadFrom(os.LookupEnv)
+	fileEnv, err := readDotEnv(".env")
+	if err != nil {
+		return nil, err
+	}
+	return LoadFrom(func(key string) (string, bool) {
+		if v, ok := os.LookupEnv(key); ok {
+			return v, true
+		}
+		v, ok := fileEnv[key]
+		return v, ok
+	})
+}
+
+func readDotEnv(filename string) (map[string]string, error) {
+	data, err := os.ReadFile(filepath.Clean(filename))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", filename, err)
+	}
+	return parseDotEnv(string(data)), nil
+}
+
+func parseDotEnv(content string) map[string]string {
+	out := make(map[string]string)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			unq := val[1 : len(val)-1]
+			unq = strings.ReplaceAll(unq, `\"`, `"`)
+			unq = strings.ReplaceAll(unq, `\\`, `\`)
+			val = unq
+		} else if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+			val = val[1 : len(val)-1]
+		} else if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		} else if idx := strings.Index(val, "\t#"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		if key != "" {
+			out[key] = val
+		}
+	}
+	return out
 }
 
 // LoadFrom reads configuration using the provided lookup function (useful for tests).
@@ -299,8 +358,8 @@ func parsePosFloat(raw string, fallback float64, name string) (float64, error) {
 		return fallback, nil
 	}
 	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v <= 0 {
-		return 0, fmt.Errorf("invalid %s: must be a positive number", name)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0, fmt.Errorf("invalid %s: must be a positive finite number", name)
 	}
 	return v, nil
 }

@@ -32,10 +32,13 @@ func TestRedactSecrets(t *testing.T) {
 		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "dozjgNryP4J3"},
 		{"bearer", "Authorization: Bearer supersecretvalue123", "supersecretvalue123"},
 		{"postgres url", "postgres://app:mySuperPass@db.internal:5432/prod", "mySuperPass"},
+		{"https url creds", "https://deploy:ultraSecret@example.com/api", "ultraSecret"},
+		{"sqlserver url", "sqlserver://sa:mssqlPass99@db.local:1433", "mssqlPass99"},
 		{"env password", "DB_PASSWORD=correcthorsebatterystaple", "correcthorsebatterystaple"},
 		{"export secret", "export APP_SECRET=\"topsecretvalue\"", "topsecretvalue"},
 		{"pem block", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1rZXktdjE="},
 		{"unclosed pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...", "MIIEowIBAAKCAQEA"},
+		{"pgp private block", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGSecretData==\n-----END PGP PRIVATE KEY BLOCK-----", "lQOYBGSecretData"},
 	}
 
 	for _, tc := range cases {
@@ -52,7 +55,7 @@ func TestRedactSecrets(t *testing.T) {
 }
 
 func TestRedactPreservesHarmlessText(t *testing.T) {
-	in := "Linux server 6.8.0 x86_64\nEMPTY_TOKEN=\nCOMMENT=# hello\n"
+	in := "Linux server 6.8.0 x86_64\nEMPTY_TOKEN=\nCOMMENT=# hello\nhttps://github.com/org/repo@v1.2.3\n"
 	out := Redact(in)
 	if out != in {
 		t.Fatalf("expected harmless text unchanged:\ngot:  %q\nwant: %q", out, in)
@@ -77,10 +80,13 @@ func TestFilenameClassifiers(t *testing.T) {
 	if IsEnvFilename("/app/environment.go") {
 		t.Fatalf("unexpected .env match")
 	}
-	if !IsPrivateKeyFilename("/root/.ssh/id_ed25519") || !IsPrivateKeyFilename("/etc/ssl/server.key") || !IsPrivateKeyFilename("cert.pem") {
-		t.Fatalf("expected private key filenames detected")
+	if !IsPrivateKeyFilename("/root/.ssh/id_ed25519") || !IsPrivateKeyFilename("/root/.ssh/id_ed25519_sk") ||
+		!IsPrivateKeyFilename("/etc/ssl/server.key") || !IsPrivateKeyFilename("cert.pem") ||
+		!IsPrivateKeyFilename("/root/.pgpass") || !IsPrivateKeyFilename("/etc/shadow") ||
+		!IsPrivateKeyFilename("/root/client.ovpn") || !IsPrivateKeyFilename("/home/u/.netrc") {
+		t.Fatalf("expected private key/credential filenames detected")
 	}
-	if IsPrivateKeyFilename("/root/.ssh/id_ed25519.pub") {
+	if IsPrivateKeyFilename("/root/.ssh/id_ed25519.pub") || IsPrivateKeyFilename("/root/.ssh/id_ed25519_sk.pub") {
 		t.Fatalf("public key should not be classified as private key")
 	}
 }

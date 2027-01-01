@@ -25,6 +25,10 @@ var (
 		netip.MustParsePrefix("::/128"),         // IPv6 unspecified
 		netip.MustParsePrefix("::1/128"),        // IPv6 loopback
 		netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
+		netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix (can embed IPv4)
+		netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix (can embed IPv4)
+		netip.MustParsePrefix("2001::/32"),      // Teredo tunneling (can embed IPv4)
+		netip.MustParsePrefix("2002::/16"),      // 6to4 tunneling (can embed IPv4)
 		netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
 		netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
 	}

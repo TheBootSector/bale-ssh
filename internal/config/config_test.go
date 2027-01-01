@@ -115,3 +115,36 @@ func TestLoadRejectsMissingTokenAndBadProxy(t *testing.T) {
 		t.Fatalf("expected error for unsupported proxy scheme")
 	}
 }
+
+func TestParseDotEnvAndFloatValidation(t *testing.T) {
+	parsed := parseDotEnv("# comment\r\n" +
+		"export BALE_BOT_TOKEN=\"123:abc\\\"def\\\\ghi\"\r\n" +
+		"SINGLE='val # keep'\r\n" +
+		"PLAIN=hello # inline comment\r\n" +
+		"BADLINE\r\n" +
+		"EMPTY=\r\n")
+	if parsed["BALE_BOT_TOKEN"] != `123:abc"def\ghi` {
+		t.Fatalf("unexpected token: %q", parsed["BALE_BOT_TOKEN"])
+	}
+	if parsed["SINGLE"] != "val # keep" {
+		t.Fatalf("unexpected single-quoted value: %q", parsed["SINGLE"])
+	}
+	if parsed["PLAIN"] != "hello" {
+		t.Fatalf("unexpected plain value: %q", parsed["PLAIN"])
+	}
+	if _, ok := parsed["BADLINE"]; ok {
+		t.Fatalf("malformed line should be ignored")
+	}
+	if parsed["EMPTY"] != "" {
+		t.Fatalf("expected empty value, got %q", parsed["EMPTY"])
+	}
+
+	for _, bad := range []string{"NaN", "+Inf", "-Inf", "0", "-1"} {
+		if _, err := LoadFrom(envMap(map[string]string{
+			"BALE_BOT_TOKEN":      "123456:TESTTOKEN_abcdefghijklmnopqrstuvwxyz",
+			"GLOBAL_RATE_PER_SEC": bad,
+		})); err == nil {
+			t.Fatalf("expected error for GLOBAL_RATE_PER_SEC=%q", bad)
+		}
+	}
+}
