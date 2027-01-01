@@ -175,3 +175,14 @@ func TestParseTarget(t *testing.T) {
 		t.Fatalf("expected error for invalid port")
 	}
 }
+
+func TestCodeBlockEscapesTripleBackticks(t *testing.T) {
+	got := codeBlock("echo ```hi```")
+	if !strings.HasPrefix(got, "```\n") || !strings.HasSuffix(got, "\n```") {
+		t.Fatalf("expected fenced code block, got %q", got)
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(got, "```\n"), "\n```")
+	if strings.Contains(inner, "```") {
+		t.Fatalf("inner text must not contain raw triple backticks: %q", inner)
+	}
+}

@@ -57,10 +57,10 @@ func keygenView(k *sshx.EphemeralKey, created bool) (string, *bale.InlineKeyboar
 	text := strings.Join([]string{
 		"*" + status + "*",
 		"",
-		"Fingerprint: " + k.Fingerprint,
+		"Fingerprint: `" + k.Fingerprint + "`",
 		"",
-		"Add this single line to ~/.ssh/authorized_keys on your server:",
-		k.AuthorizedLine,
+		"Add this single line to `~/.ssh/authorized_keys` on your server:",
+		codeBlock(k.AuthorizedLine),
 		"",
 		"This private key lives only in RAM and is never written to disk.",
 	}, "\n")
@@ -110,9 +110,9 @@ func buildTOFUView(tid, hostPort, keyType, fingerprint string) (string, *bale.In
 	text := strings.Join([]string{
 		"*Verify Host Fingerprint (First Connect)*",
 		"",
-		"Host: " + hostPort,
-		"Key type: " + keyType,
-		"SHA256: " + fingerprint,
+		"Host: `" + hostPort + "`",
+		"Key type: `" + keyType + "`",
+		"SHA256: `" + fingerprint + "`",
 		"",
 		"Only trust this key if it matches your server's SSH host key.",
 	}, "\n")
@@ -128,7 +128,7 @@ func buildTOFUView(tid, hostPort, keyType, fingerprint string) (string, *bale.In
 }
 
 func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKeyboardMarkup) {
-	header := fmt.Sprintf("*Connected* — %s (%d items · %s)\n%s · %s",
+	header := fmt.Sprintf("*Connected* — `%s` (%d items · %s)\n`%s` · %s",
 		page.Dir, page.TotalItems, page.Sort.Label(), sess.Target(), sess.AuthMethod)
 	if page.TotalItems == 0 {
 		header += "\n\n(empty directory)"
@@ -239,8 +239,8 @@ func runningView(sess *sshx.Session, cmd string, snapshot string) (string, *bale
 	if body == "" {
 		body = "(waiting for output...)"
 	}
-	text := fmt.Sprintf("*Running* on %s (%s)\n$ %s\n\n%s",
-		sess.Target(), sess.CWD(), truncateLabel(cmd, 120), body)
+	text := fmt.Sprintf("*Running* on `%s` (`%s`)\n`$ %s`\n\n%s",
+		sess.Target(), sess.CWD(), truncateLabel(cmd, 120), codeBlock(body))
 	markup := &bale.InlineKeyboardMarkup{
 		InlineKeyboard: [][]bale.InlineKeyboardButton{
 			{
@@ -270,11 +270,11 @@ func commandOutputView(sess *sshx.Session, cached *outputCache, pageIdx int) (st
 		body = "(no output)"
 	}
 
-	header := fmt.Sprintf("*%s* (%s)\n$ %s", sess.Target(), status, truncateLabel(cached.Command, 120))
+	header := fmt.Sprintf("*%s* (%s)\n`$ %s`", sess.Target(), status, truncateLabel(cached.Command, 120))
 	if len(cached.Paginated.Pages) > 1 {
 		header += fmt.Sprintf("\nPage %d/%d", pageIdx+1, len(cached.Paginated.Pages))
 	}
-	text := header + "\n\n" + body
+	text := header + "\n\n" + codeBlock(body)
 
 	var rows [][]bale.InlineKeyboardButton
 	if len(cached.Paginated.Pages) > 1 {
@@ -335,6 +335,12 @@ func sessionsView(sessions []*sshx.Session, activeID string) (string, *bale.Inli
 		})
 	}
 	return strings.Join(lines, "\n"), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func codeBlock(s string) string {
+	// Prevent embedded triple backticks from closing the Bale monospace fence early.
+	safe := strings.ReplaceAll(s, "```", "``\u200b`")
+	return "```\n" + safe + "\n```"
 }
 
 func truncateLabel(s string, maxRunes int) string {

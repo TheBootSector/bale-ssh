@@ -914,7 +914,7 @@ func (b *Bot) handlePreview(ctx context.Context, cbID string, userID, chatID, ms
 	if truncated {
 		note = "\n(truncated to first 64 KiB)"
 	}
-	text := fmt.Sprintf("*Preview:* %s%s\n\n%s", target, note, content)
+	text := fmt.Sprintf("*Preview:* `%s`%s\n\n%s", target, note, codeBlock(truncateOutputTail(content, 3400)))
 	markup := &bale.InlineKeyboardMarkup{
 		InlineKeyboard: [][]bale.InlineKeyboardButton{
 			{
