@@ -133,7 +133,7 @@ func sessCB(sessionID, action string) string {
 
 func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKeyboardMarkup) {
 	header := fmt.Sprintf("*Connected* — %s (%d items · %s)\n%s · %s",
-		inlineCode(page.Dir), page.TotalItems, page.Sort.Label(), inlineCode(sess.Target()), sess.AuthMethod)
+		inlineCode(truncateLabel(page.Dir, 120)), page.TotalItems, page.Sort.Label(), inlineCode(truncateLabel(sess.Target(), 120)), sess.AuthMethod)
 	if page.TotalItems == 0 {
 		header += "\n\n(empty directory)"
 	}
@@ -207,7 +207,7 @@ func fileInfoView(sessionID, fullPath string, token int, size int64) (string, *b
 	lines := []string{
 		"*File Details*",
 		"",
-		"Path: " + inlineCode(fullPath),
+		"Path: " + inlineCode(truncateLabel(fullPath, 256)),
 		fmt.Sprintf("Size: %s", formatBytes(size)),
 	}
 	if redact.IsPrivateKeyFilename(fullPath) {
@@ -244,7 +244,7 @@ func runningView(sess *sshx.Session, cmd string, snapshot string) (string, *bale
 		body = "(waiting for output...)"
 	}
 	text := fmt.Sprintf("*Running* on %s (%s)\n%s\n\n%s",
-		inlineCode(sess.Target()), inlineCode(sess.CWD()), inlineCode("$ "+truncateLabel(cmd, 120)), codeBlock(body))
+		inlineCode(truncateLabel(sess.Target(), 120)), inlineCode(truncateLabel(sess.CWD(), 120)), inlineCode("$ "+truncateLabel(cmd, 120)), codeBlock(body))
 	markup := &bale.InlineKeyboardMarkup{
 		InlineKeyboard: [][]bale.InlineKeyboardButton{
 			{
@@ -274,7 +274,7 @@ func commandOutputView(sess *sshx.Session, cached *outputCache, pageIdx int) (st
 		body = "(no output)"
 	}
 
-	header := fmt.Sprintf("%s (%s)\n%s", inlineCode(sess.Target()), status, inlineCode("$ "+truncateLabel(cached.Command, 120)))
+	header := fmt.Sprintf("%s (%s)\n%s", inlineCode(truncateLabel(sess.Target(), 120)), status, inlineCode("$ "+truncateLabel(cached.Command, 120)))
 	if len(cached.Paginated.Pages) > 1 {
 		header += fmt.Sprintf("\nPage %d/%d", pageIdx+1, len(cached.Paginated.Pages))
 	}
@@ -332,13 +332,13 @@ func sessionsView(sessions []*sshx.Session, activeID string) (string, *bale.Inli
 		if s.ID == activeID {
 			marker = "▶"
 		}
-		lines = append(lines, fmt.Sprintf("%s #%s %s (%s)", marker, s.ID, inlineCode(s.Target()), inlineCode(s.CWD())))
+		lines = append(lines, fmt.Sprintf("%s #%s %s (%s)", marker, s.ID, inlineCode(truncateLabel(s.Target(), 120)), inlineCode(truncateLabel(s.CWD(), 120))))
 		rows = append(rows, []bale.InlineKeyboardButton{
 			{Text: "Use #" + s.ID, CallbackData: "ses:" + s.ID, Style: "primary"},
 			{Text: "Close #" + s.ID, CallbackData: "cls:" + s.ID, Style: "danger"},
 		})
 	}
-	return strings.Join(lines, "\n"), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
+	return output.Clamp(strings.Join(lines, "\n"), 4000), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func inlineCode(s string) string {

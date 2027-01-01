@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TheBootSector/bale-ssh/internal/bale"
 	"github.com/TheBootSector/bale-ssh/internal/config"
@@ -49,6 +51,7 @@ const (
 	stepAwaitKeyUpload
 	stepAwaitKeyPassphrase
 	stepAwaitUploadFile
+	stepConnecting
 )
 
 type pendingConnect struct {
@@ -86,6 +89,8 @@ type userState struct {
 	step            inputStep
 	pending         *pendingConnect
 	uploadSessionID string
+	connectID       string
+	expiresAt       time.Time
 }
 
 type outputCache struct {
@@ -166,7 +171,9 @@ func (b *Bot) reapExpiredStates() {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	for uid, st := range b.states {
-		if st.pending != nil && now.After(st.pending.ExpiresAt) {
+		expired := (st.pending != nil && now.After(st.pending.ExpiresAt)) ||
+			(!st.expiresAt.IsZero() && now.After(st.expiresAt))
+		if expired {
 			st.pending.wipe()
 			st.pending = nil
 			st.step = stepNone
@@ -313,6 +320,11 @@ func (b *Bot) handleMessage(ctx context.Context, msg *bale.Message) {
 		}
 		b.handleSFTPUpload(ctx, userID, chatID, msg.Document)
 		return
+	case stepConnecting:
+		// Guard against double-sent passwords executing on another active session.
+		b.deleteBestEffort(ctx, chatID, msg.MessageID)
+		_, _ = b.send(ctx, userID, chatID, "Connection in progress. Please wait or send /cancel.", nil)
+		return
 	}
 
 	// Plain document outside upload flow gives a helpful hint.
@@ -398,9 +410,9 @@ func (b *Bot) handleCommand(ctx context.Context, userID, chatID, msgID int64, cm
 			return
 		}
 		if removed {
-			_, _ = b.send(ctx, userID, chatID, "Removed pinned host key for "+hp+".", nil)
+			_, _ = b.send(ctx, userID, chatID, "Removed pinned host key for "+inlineCode(hp)+".", nil)
 		} else {
-			_, _ = b.send(ctx, userID, chatID, "No pinned host key found for "+hp+".", nil)
+			_, _ = b.send(ctx, userID, chatID, "No pinned host key found for "+inlineCode(hp)+".", nil)
 		}
 	case "/cancel":
 		b.clearState(userID)
@@ -460,9 +472,10 @@ func (b *Bot) handlePasswordInput(ctx context.Context, userID, chatID int64, pw 
 		return
 	}
 
+	connID := randomTokenID()
 	b.stateMu.Lock()
 	st := b.states[userID]
-	if st == nil || st.pending == nil {
+	if st == nil || st.pending == nil || st.step != stepAwaitPassword {
 		b.stateMu.Unlock()
 		return
 	}
@@ -470,10 +483,13 @@ func (b *Bot) handlePasswordInput(ctx context.Context, userID, chatID int64, pw 
 	p.AuthMethod = "password"
 	p.Password = []byte(pw)
 	p.ExpiresAt = time.Now().Add(pendingTTL)
-	st.step = stepNone
+	st.pending = nil
+	st.step = stepConnecting
+	st.connectID = connID
+	st.expiresAt = p.ExpiresAt
 	b.stateMu.Unlock()
 
-	b.attemptConnect(ctx, userID, chatID, p, "")
+	b.attemptConnect(ctx, userID, chatID, p, "", connID)
 }
 
 func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *bale.Document) {
@@ -481,9 +497,24 @@ func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *ba
 		_, _ = b.send(ctx, userID, chatID, "Key file is too large (max 64 KiB).", nil)
 		return
 	}
+	b.stateMu.Lock()
+	origState := b.states[userID]
+	var origPending *pendingConnect
+	if origState != nil && origState.step == stepAwaitKeyUpload {
+		origPending = origState.pending
+	}
+	b.stateMu.Unlock()
+	if origPending == nil {
+		return
+	}
+
 	fileInfo, err := b.api.GetFile(ctx, doc.FileID)
 	if err != nil {
 		_, _ = b.send(ctx, userID, chatID, "Could not fetch uploaded key file from Bale.", nil)
+		return
+	}
+	if fileInfo.FileSize > b.cfg.MaxKeyUploadBytes {
+		_, _ = b.send(ctx, userID, chatID, "Key file is too large (max 64 KiB).", nil)
 		return
 	}
 	raw, err := b.api.DownloadFile(ctx, fileInfo.FilePath, b.cfg.MaxKeyUploadBytes)
@@ -497,13 +528,16 @@ func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *ba
 		var ppErr *ssh.PassphraseMissingError
 		if errors.As(err, &ppErr) {
 			b.stateMu.Lock()
-			if st := b.states[userID]; st != nil && st.pending != nil {
-				st.pending.RawKey = raw
-				st.pending.AuthMethod = "key"
-				st.pending.ExpiresAt = time.Now().Add(pendingTTL)
+			if st := b.states[userID]; st == origState && st.pending == origPending && st.step == stepAwaitKeyUpload {
+				origPending.RawKey = raw
+				origPending.AuthMethod = "key"
+				origPending.ExpiresAt = time.Now().Add(pendingTTL)
 				st.step = stepAwaitKeyPassphrase
+				st.expiresAt = origPending.ExpiresAt
 			} else {
 				sshx.ZeroBytes(raw)
+				b.stateMu.Unlock()
+				return
 			}
 			b.stateMu.Unlock()
 			_, _ = b.send(ctx, userID, chatID, "Key is encrypted. Send its passphrase (message will be deleted best-effort) or /cancel.", nil)
@@ -515,9 +549,10 @@ func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *ba
 	}
 	sshx.ZeroBytes(raw)
 
+	connID := randomTokenID()
 	b.stateMu.Lock()
 	st := b.states[userID]
-	if st == nil || st.pending == nil {
+	if st != origState || st.pending != origPending || st.step != stepAwaitKeyUpload {
 		b.stateMu.Unlock()
 		return
 	}
@@ -533,10 +568,13 @@ func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *ba
 	p.AuthMethod = "key"
 	p.Signer = signer
 	p.ExpiresAt = time.Now().Add(pendingTTL)
-	st.step = stepNone
+	st.pending = nil
+	st.step = stepConnecting
+	st.connectID = connID
+	st.expiresAt = p.ExpiresAt
 	b.stateMu.Unlock()
 
-	b.attemptConnect(ctx, userID, chatID, p, "")
+	b.attemptConnect(ctx, userID, chatID, p, "", connID)
 }
 
 func (b *Bot) handleKeyPassphrase(ctx context.Context, userID, chatID int64, passphrase string) {
@@ -545,40 +583,54 @@ func (b *Bot) handleKeyPassphrase(ctx context.Context, userID, chatID int64, pas
 
 	b.stateMu.Lock()
 	st := b.states[userID]
-	if st == nil || st.pending == nil || len(st.pending.RawKey) == 0 {
+	if st == nil || st.pending == nil || st.step != stepAwaitKeyPassphrase || len(st.pending.RawKey) == 0 {
 		b.stateMu.Unlock()
 		return
 	}
 	p := st.pending
 	raw := p.RawKey
 	p.RawKey = nil
+	st.pending = nil
+	connID := randomTokenID()
+	st.step = stepConnecting
+	st.connectID = connID
+	st.expiresAt = time.Now().Add(pendingTTL)
 	b.stateMu.Unlock()
 
 	defer sshx.ZeroBytes(raw)
 
 	signer, _, err := sshx.ParseUploadedPrivateKey(raw, pwBytes)
 	if err != nil {
-		b.clearState(userID)
+		p.wipe()
+		b.clearConnectState(userID, connID)
 		_, _ = b.send(ctx, userID, chatID, "Failed to unlock private key with that passphrase.", nil)
 		return
 	}
 
 	b.stateMu.Lock()
 	st = b.states[userID]
-	if st == nil || st.pending != p {
-		b.stateMu.Unlock()
+	canceled := st == nil || st.connectID != connID
+	b.stateMu.Unlock()
+	if canceled {
 		p.wipe()
 		return
 	}
+
 	p.Signer = signer
 	p.ExpiresAt = time.Now().Add(pendingTTL)
-	st.step = stepNone
-	b.stateMu.Unlock()
-
-	b.attemptConnect(ctx, userID, chatID, p, "")
+	b.attemptConnect(ctx, userID, chatID, p, "", connID)
 }
 
-func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendingConnect, confirmedB64 string) {
+func (b *Bot) clearConnectState(userID int64, connID string) {
+	b.stateMu.Lock()
+	if st := b.states[userID]; st != nil && (connID == "" || st.connectID == connID) {
+		st.pending.wipe()
+		delete(b.states, userID)
+	}
+	b.stateMu.Unlock()
+}
+
+func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendingConnect, confirmedB64, connID string) {
 	wipePending := true
 	defer func() {
 		if wipePending {
@@ -607,12 +659,8 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 	})
 	if err == nil {
 		// Transfer ownership of SignerCleanup to the active session and wipe local pending state.
-		b.stateMu.Lock()
 		p.SignerCleanup = nil
-		if st := b.states[userID]; st != nil && st.pending == p {
-			delete(b.states, userID)
-		}
-		b.stateMu.Unlock()
+		b.clearConnectState(userID, connID)
 
 		b.showBrowser(ctx, userID, chatID, sess, sess.CWD(), 0)
 		return
@@ -622,10 +670,19 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 	if errors.As(err, &unk) {
 		tid := randomTokenID()
 		b.stateMu.Lock()
+		st := b.states[userID]
+		if connID != "" && (st == nil || st.connectID != connID) {
+			b.stateMu.Unlock()
+			return
+		}
 		p.TOFUId = tid
 		p.TOFUB64 = unk.Base64Key
 		p.ExpiresAt = time.Now().Add(pendingTTL)
-		b.states[userID] = &userState{step: stepNone, pending: p}
+		b.states[userID] = &userState{
+			step:      stepNone,
+			pending:   p,
+			expiresAt: p.ExpiresAt,
+		}
 		b.stateMu.Unlock()
 		wipePending = false
 
@@ -635,7 +692,7 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 	}
 
 	// Any other error: wipe pending credentials immediately (also via defer above for detached p).
-	b.clearState(userID)
+	b.clearConnectState(userID, connID)
 	var mm *sshx.HostKeyMismatchError
 	if errors.As(err, &mm) {
 		_, _ = b.send(ctx, userID, chatID,
@@ -649,7 +706,7 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 }
 
 func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
-	if cb.Message == nil || cb.Message.Chat.Type != "private" {
+	if cb.Message == nil || cb.Message.Chat.Type != "private" || cb.From.ID == 0 {
 		return
 	}
 	userID := cb.From.ID
@@ -691,6 +748,11 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 	case data == "auth:p":
 		b.stateMu.Lock()
 		st := b.states[userID]
+		if st != nil && st.step == stepConnecting {
+			b.stateMu.Unlock()
+			b.answerCB(ctx, cb.ID, "Connection in progress", true)
+			return
+		}
 		if st == nil || st.pending == nil {
 			b.stateMu.Unlock()
 			_, _ = b.send(ctx, userID, chatID, "Session expired. Run /connect again.", nil)
@@ -698,12 +760,18 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 		}
 		st.step = stepAwaitPassword
 		st.pending.ExpiresAt = time.Now().Add(pendingTTL)
+		st.expiresAt = st.pending.ExpiresAt
 		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "", false)
 		_, _ = b.send(ctx, userID, chatID, "Send your SSH password now. Bot API is not E2EE; your message will be deleted best-effort. Use /cancel to abort.", nil)
 	case data == "auth:u":
 		b.stateMu.Lock()
 		st := b.states[userID]
+		if st != nil && st.step == stepConnecting {
+			b.stateMu.Unlock()
+			b.answerCB(ctx, cb.ID, "Connection in progress", true)
+			return
+		}
 		if st == nil || st.pending == nil {
 			b.stateMu.Unlock()
 			_, _ = b.send(ctx, userID, chatID, "Session expired. Run /connect again.", nil)
@@ -711,11 +779,13 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 		}
 		st.step = stepAwaitKeyUpload
 		st.pending.ExpiresAt = time.Now().Add(pendingTTL)
+		st.expiresAt = st.pending.ExpiresAt
 		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "", false)
 		_, _ = b.send(ctx, userID, chatID, "Upload your private key file (max 64 KiB). It stays only in RAM and will be deleted best-effort.", nil)
 	case strings.HasPrefix(data, "tofu:y:"):
 		tid := strings.TrimPrefix(data, "tofu:y:")
+		connID := randomTokenID()
 		b.stateMu.Lock()
 		st := b.states[userID]
 		if st == nil || st.pending == nil || st.pending.TOFUId != tid {
@@ -726,10 +796,12 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 		p := st.pending
 		b64 := p.TOFUB64
 		st.pending = nil
-		delete(b.states, userID)
+		st.step = stepConnecting
+		st.connectID = connID
+		st.expiresAt = time.Now().Add(pendingTTL)
 		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "Connecting…", false)
-		b.attemptConnect(ctx, userID, chatID, p, b64)
+		b.attemptConnect(ctx, userID, chatID, p, b64, connID)
 	case strings.HasPrefix(data, "tofu:n:"):
 		tid := strings.TrimPrefix(data, "tofu:n:")
 		b.stateMu.Lock()
@@ -764,6 +836,12 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 			b.answerCB(ctx, cb.ID, "Session not found", true)
 			return
 		}
+		b.stateMu.Lock()
+		if st := b.states[userID]; st != nil && st.step == stepAwaitUploadFile && st.uploadSessionID == sid {
+			st.pending.wipe()
+			delete(b.states, userID)
+		}
+		b.stateMu.Unlock()
 		b.clearSessionCache(sid)
 		b.answerCB(ctx, cb.ID, "Closed #"+sid, false)
 		sessions, activeID := b.sshMgr.ListSessions(userID)
@@ -777,6 +855,11 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 	b.stateMu.Lock()
 	st := b.states[userID]
+	if st != nil && st.step == stepConnecting {
+		b.stateMu.Unlock()
+		_, _ = b.send(ctx, userID, chatID, "Connection in progress. Please wait or /cancel.", nil)
+		return
+	}
 	if st == nil || st.pending == nil {
 		b.stateMu.Unlock()
 		_, _ = b.send(ctx, userID, chatID, "Session expired. Run /connect again.", nil)
@@ -793,7 +876,10 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 	}
 	if created {
 		b.stateMu.Lock()
-		p.ExpiresAt = time.Now().Add(pendingTTL)
+		if st := b.states[userID]; st != nil && st.pending == p {
+			p.ExpiresAt = time.Now().Add(pendingTTL)
+			st.expiresAt = p.ExpiresAt
+		}
 		b.stateMu.Unlock()
 		text, markup := keygenView(k, true)
 		markup.InlineKeyboard = append([][]bale.InlineKeyboardButton{
@@ -810,6 +896,7 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 		return
 	}
 
+	connID := randomTokenID()
 	b.stateMu.Lock()
 	st = b.states[userID]
 	if st == nil || st.pending != p {
@@ -820,10 +907,14 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 	p.AuthMethod = "ed25519"
 	p.Signer = signer
 	p.SignerCleanup = cleanup
-	st.step = stepNone
+	p.ExpiresAt = time.Now().Add(pendingTTL)
+	st.pending = nil
+	st.step = stepConnecting
+	st.connectID = connID
+	st.expiresAt = p.ExpiresAt
 	b.stateMu.Unlock()
 
-	b.attemptConnect(ctx, userID, chatID, p, "")
+	b.attemptConnect(ctx, userID, chatID, p, "", connID)
 }
 
 func parseSessionCB(data string) (sessionID, action string) {
@@ -859,7 +950,12 @@ func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery,
 
 	switch {
 	case data == "disc":
-		b.clearState(userID)
+		b.stateMu.Lock()
+		if st := b.states[userID]; st != nil && st.step == stepAwaitUploadFile && st.uploadSessionID == sess.ID {
+			st.pending.wipe()
+			delete(b.states, userID)
+		}
+		b.stateMu.Unlock()
 		_ = b.sshMgr.Disconnect(userID, sess.ID)
 		b.clearSessionCache(sess.ID)
 		b.answerCB(ctx, cb.ID, "Disconnected", false)
@@ -937,6 +1033,7 @@ func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery,
 			step:            stepAwaitUploadFile,
 			pending:         &pendingConnect{ExpiresAt: time.Now().Add(pendingTTL)},
 			uploadSessionID: sess.ID,
+			expiresAt:       time.Now().Add(pendingTTL),
 		}
 		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "", false)
@@ -992,6 +1089,20 @@ func (b *Bot) handlePreview(ctx context.Context, cbID string, userID, chatID, ms
 		b.answerCB(ctx, cbID, "Read failed", true)
 		return
 	}
+	markup := &bale.InlineKeyboardMarkup{
+		InlineKeyboard: [][]bale.InlineKeyboardButton{
+			{
+				{Text: "Download", CallbackData: sessCB(sess.ID, fmt.Sprintf("dl:%d", tok)), Style: "primary"},
+				{Text: "Back to Files", CallbackData: sessCB(sess.ID, "back")},
+			},
+		},
+	}
+	if isLikelyBinary(data, truncated) {
+		b.answerCB(ctx, cbID, "", false)
+		text := fmt.Sprintf("*Preview:* %s\n\nBinary file detected — use Download instead.", inlineCode(truncateLabel(target, 256)))
+		_, _ = b.editOrSend(ctx, userID, chatID, msgID, text, markup)
+		return
+	}
 	var content string
 	if redact.IsEnvFilename(target) {
 		content = redact.RedactEnvContent(redact.StripANSI(string(data)))
@@ -1002,17 +1113,33 @@ func (b *Bot) handlePreview(ctx context.Context, cbID string, userID, chatID, ms
 	if truncated {
 		note = "\n(truncated to first 64 KiB)"
 	}
-	text := fmt.Sprintf("*Preview:* %s%s\n\n%s", inlineCode(target), note, codeBlock(truncateOutputHead(content, 3400)))
-	markup := &bale.InlineKeyboardMarkup{
-		InlineKeyboard: [][]bale.InlineKeyboardButton{
-			{
-				{Text: "Download", CallbackData: sessCB(sess.ID, fmt.Sprintf("dl:%d", tok)), Style: "primary"},
-				{Text: "Back to Files", CallbackData: sessCB(sess.ID, "back")},
-			},
-		},
-	}
+	text := fmt.Sprintf("*Preview:* %s%s\n\n%s", inlineCode(truncateLabel(target, 256)), note, codeBlock(truncateOutputHead(content, 3400)))
 	b.answerCB(ctx, cbID, "", false)
 	_, _ = b.editOrSend(ctx, userID, chatID, msgID, text, markup)
+}
+
+func isLikelyBinary(data []byte, truncated bool) bool {
+	if len(data) == 0 {
+		return false
+	}
+	sample := data
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	for _, c := range sample {
+		if c == 0 {
+			return true
+		}
+	}
+	// Avoid misclassifying a valid UTF-8 file cut mid-rune at the preview limit.
+	if truncated && len(sample) == len(data) {
+		for trim := 1; trim <= 3 && trim < len(sample); trim++ {
+			if utf8.Valid(sample[:len(sample)-trim]) {
+				return false
+			}
+		}
+	}
+	return !utf8.Valid(sample)
 }
 
 func (b *Bot) handleDownload(ctx context.Context, cbID string, userID, chatID int64, sess *sshx.Session, rawTok string) {
@@ -1059,12 +1186,20 @@ func (b *Bot) handleDownload(ctx context.Context, cbID string, userID, chatID in
 
 func (b *Bot) handleSFTPUpload(ctx context.Context, userID, chatID int64, doc *bale.Document) {
 	b.stateMu.Lock()
+	origState := b.states[userID]
 	uploadSID := ""
-	if st := b.states[userID]; st != nil {
-		uploadSID = st.uploadSessionID
+	if origState != nil {
+		uploadSID = origState.uploadSessionID
 	}
 	b.stateMu.Unlock()
-	defer b.clearState(userID)
+	defer func() {
+		b.stateMu.Lock()
+		if origState != nil && b.states[userID] == origState {
+			origState.pending.wipe()
+			delete(b.states, userID)
+		}
+		b.stateMu.Unlock()
+	}()
 
 	var (
 		sess *sshx.Session
@@ -1088,6 +1223,10 @@ func (b *Bot) handleSFTPUpload(ctx context.Context, userID, chatID int64, doc *b
 		_, _ = b.send(ctx, userID, chatID, "Could not fetch file metadata from Bale.", nil)
 		return
 	}
+	if fileInfo.FileSize > b.cfg.MaxUploadBytes {
+		_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("File exceeds upload limit (%s).", formatBytes(b.cfg.MaxUploadBytes)), nil)
+		return
+	}
 	data, err := b.api.DownloadFile(ctx, fileInfo.FilePath, b.cfg.MaxUploadBytes)
 	if err != nil {
 		_, _ = b.send(ctx, userID, chatID, "Failed to download file from Bale.", nil)
@@ -1102,14 +1241,14 @@ func (b *Bot) handleSFTPUpload(ctx context.Context, userID, chatID int64, doc *b
 		_, _ = b.send(ctx, userID, chatID, "Upload failed: "+redact.Sanitize(err.Error()), nil)
 		return
 	}
-	_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("Uploaded %s (%s).", remotePath, formatBytes(int64(len(data)))), nil)
+	_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("Uploaded %s (%s).", inlineCode(remotePath), formatBytes(int64(len(data)))), nil)
 	b.showBrowser(ctx, userID, chatID, sess, sess.CWD(), sess.Browser.Page())
 }
 
 func (b *Bot) showBrowser(ctx context.Context, userID, chatID int64, sess *sshx.Session, dir string, page int) {
 	dirPage, err := sess.ListDir(dir, page, defaultBrowserItems)
 	if err != nil {
-		_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("*Connected* to %s\n(SFTP browser unavailable: %s)\nSend a command to run it.", sess.Target(), redact.Sanitize(err.Error())), nil)
+		_, _ = b.send(ctx, userID, chatID, fmt.Sprintf("*Connected* to %s\n(SFTP browser unavailable: %s)\nSend a command to run it.", inlineCode(sess.Target()), redact.Sanitize(err.Error())), nil)
 		return
 	}
 	text, markup := browserView(sess, dirPage)
@@ -1268,10 +1407,25 @@ func parseTarget(raw string) (user, host string, port int, err error) {
 	if host == "" {
 		return "", "", 0, errors.New("host cannot be empty")
 	}
-	if strings.ContainsAny(user, " \t\r\n") || strings.ContainsAny(host, " \t\r\n") {
-		return "", "", 0, errors.New("username and host must not contain whitespace")
+	if strings.ContainsAny(user, " \t\r\n") || strings.ContainsAny(host, " \t\r\n") ||
+		hasControlChar(user) || hasControlChar(host) {
+		return "", "", 0, errors.New("username and host must not contain whitespace or control characters")
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", "", 0, fmt.Errorf("invalid host %q", host)
+		}
 	}
 	return user, host, port, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func randomTokenID() string {
