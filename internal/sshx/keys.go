@@ -31,16 +31,21 @@ type EphemeralKey struct {
 	CreatedAt      time.Time
 	LastUsed       time.Time
 
+	mu   sync.Mutex
 	seed []byte
 }
 
 // Signer creates an ssh.Signer from the RAM-only seed.
 // The returned cleanup function wipes the derived key copy.
 func (k *EphemeralKey) Signer() (ssh.Signer, func(), error) {
+	k.mu.Lock()
 	if len(k.seed) != ed25519.SeedSize {
+		k.mu.Unlock()
 		return nil, func() {}, errors.New("ephemeral key has been wiped")
 	}
 	priv := ed25519.NewKeyFromSeed(k.seed)
+	k.mu.Unlock()
+
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		ZeroBytes(priv)
@@ -54,8 +59,10 @@ func (k *EphemeralKey) Signer() (ssh.Signer, func(), error) {
 
 // Wipe zeroes the private key seed in RAM.
 func (k *EphemeralKey) Wipe() {
+	k.mu.Lock()
 	ZeroBytes(k.seed)
 	k.seed = nil
+	k.mu.Unlock()
 }
 
 // GenerateEd25519 creates a fresh RAM-only Ed25519 keypair formatted for authorized_keys.
@@ -112,6 +119,11 @@ func ParseUploadedPrivateKey(raw, passphrase []byte) (ssh.Signer, string, error)
 	return signer, ssh.FingerprintSHA256(signer.PublicKey()), nil
 }
 
+const maxVaultKeys = 10000
+
+// ErrKeyVaultFull indicates the RAM key vault hit its multi-tenant entry limit.
+var ErrKeyVaultFull = errors.New("ephemeral key vault capacity reached")
+
 // KeyVault stores ephemeral per-user Ed25519 keypairs strictly in RAM.
 type KeyVault struct {
 	mu   sync.Mutex
@@ -135,13 +147,26 @@ func (v *KeyVault) GetOrCreate(userID int64) (*EphemeralKey, bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	now := time.Now()
 	if k, ok := v.keys[userID]; ok {
-		if time.Since(k.LastUsed) <= v.ttl {
-			k.LastUsed = time.Now()
+		if now.Sub(k.LastUsed) <= v.ttl {
+			k.LastUsed = now
 			return k, false, nil
 		}
 		k.Wipe()
 		delete(v.keys, userID)
+	}
+
+	if len(v.keys) >= maxVaultKeys {
+		for uid, ek := range v.keys {
+			if now.Sub(ek.LastUsed) > v.ttl {
+				ek.Wipe()
+				delete(v.keys, uid)
+			}
+		}
+		if len(v.keys) >= maxVaultKeys {
+			return nil, false, ErrKeyVaultFull
+		}
 	}
 
 	k, err := GenerateEd25519()

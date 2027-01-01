@@ -273,8 +273,13 @@ func ListDirectory(client *sftp.Client, dir string, state *BrowserState, page, p
 func SanitizeUploadName(name string) (string, error) {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = path.Base(strings.TrimSpace(name))
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) {
+	if name == "" || name == "." || name == ".." {
 		return "", fmt.Errorf("invalid upload filename %q", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid control character in upload filename %q", name)
+		}
 	}
 	return name, nil
 }

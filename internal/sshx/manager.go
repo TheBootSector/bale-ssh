@@ -325,6 +325,7 @@ type Manager struct {
 	stopReaper  chan struct{}
 	reaperDone  chan struct{}
 	reaperClose sync.Once
+	watchWG     sync.WaitGroup
 }
 
 // NewManager initializes a multi-tenant SSH/SFTP manager and starts idle session reaping.
@@ -392,6 +393,7 @@ func (m *Manager) Close() {
 	for _, s := range toClose {
 		s.close()
 	}
+	m.watchWG.Wait()
 	m.KeyVault.WipeAll()
 }
 
@@ -476,7 +478,14 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (*Session, er
 	}
 	m.mu.Unlock()
 
-	var authMethods []ssh.AuthMethod
+	var (
+		authMethods []ssh.AuthMethod
+		pwBuf       []byte
+	)
+	defer func() {
+		ZeroBytes(pwBuf)
+	}()
+
 	switch req.AuthMethod {
 	case "ed25519", "key":
 		if req.Signer == nil {
@@ -487,9 +496,25 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (*Session, er
 		if len(req.Password) == 0 {
 			return nil, errors.New("password cannot be empty")
 		}
-		// Copy only for the handshake duration and wipe inside closure after use.
-		pwCopy := string(req.Password)
-		authMethods = append(authMethods, ssh.Password(pwCopy))
+		// Copy into a local mutable buffer wiped on return; x/crypto/ssh requires
+		// returning a Go string from PasswordCallback/KeyboardInteractive.
+		pwBuf = make([]byte, len(req.Password))
+		copy(pwBuf, req.Password)
+		ZeroBytes(req.Password)
+		authMethods = append(authMethods, ssh.PasswordCallback(func() (string, error) {
+			return string(pwBuf), nil
+		}))
+		var kbiTried bool
+		authMethods = append(authMethods, ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+			if kbiTried || len(questions) != 1 || len(echos) != 1 || echos[0] {
+				return make([]string, len(questions)), nil
+			}
+			if !strings.Contains(strings.ToLower(questions[0]), "password") {
+				return make([]string, len(questions)), nil
+			}
+			kbiTried = true
+			return []string{string(pwBuf)}, nil
+		}))
 	default:
 		return nil, fmt.Errorf("unsupported auth method %q", req.AuthMethod)
 	}
@@ -522,17 +547,22 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (*Session, er
 	_ = rawConn.SetDeadline(time.Time{})
 
 	client := ssh.NewClient(c, chans, reqs)
-	sftpClient, sftpErr := sftp.NewClient(client)
-	cwd := "/"
-	if sftpErr == nil {
-		if wd, err := sftpClient.Getwd(); err == nil && wd != "" {
-			cwd = path.Clean(wd)
-		}
+	sftpClient, cwd, sftpInitErr := initSFTPWithContext(dialCtx, client)
+	if sftpInitErr != nil {
+		return nil, fmt.Errorf("initialize SFTP subsystem: %w", sftpInitErr)
 	}
 
 	now := time.Now()
 	m.mu.Lock()
-	if m.totalCount >= m.cfg.MaxTotal || len(m.sessions[req.UserID]) >= m.cfg.MaxPerUser {
+	if m.totalCount >= m.cfg.MaxTotal {
+		m.mu.Unlock()
+		if sftpClient != nil {
+			_ = sftpClient.Close()
+		}
+		_ = client.Close()
+		return nil, ErrGlobalQuotaExceeded
+	}
+	if len(m.sessions[req.UserID]) >= m.cfg.MaxPerUser {
 		m.mu.Unlock()
 		if sftpClient != nil {
 			_ = sftpClient.Close()
@@ -565,9 +595,84 @@ func (m *Manager) Connect(ctx context.Context, req ConnectRequest) (*Session, er
 	m.active[req.UserID] = sid
 	m.totalCount++
 	keepSigner = true
+	m.watchWG.Add(1)
 	m.mu.Unlock()
 
+	go m.watchSession(sess, client)
+
 	return sess, nil
+}
+
+type sftpInitResult struct {
+	client *sftp.Client
+	cwd    string
+	err    error
+}
+
+// initSFTPWithContext bounds SFTP subsystem negotiation so a stalled server
+// cannot hang Connect indefinitely. Returns a non-nil error only when ctx expires
+// (after closing client); servers without SFTP fall back to shell-only mode.
+func initSFTPWithContext(ctx context.Context, client *ssh.Client) (*sftp.Client, string, error) {
+	ch := make(chan sftpInitResult, 1)
+	go func() {
+		sc, err := sftp.NewClient(client)
+		if err != nil {
+			ch <- sftpInitResult{err: err}
+			return
+		}
+		cwd := "/"
+		if wd, err := sc.Getwd(); err == nil && wd != "" {
+			cwd = path.Clean(wd)
+		}
+		ch <- sftpInitResult{client: sc, cwd: cwd}
+	}()
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, "/", nil
+		}
+		return res.client, res.cwd, nil
+	case <-ctx.Done():
+		_ = client.Close()
+		go func() {
+			if res := <-ch; res.client != nil {
+				_ = res.client.Close()
+			}
+		}()
+		return nil, "/", ctx.Err()
+	}
+}
+
+func (m *Manager) watchSession(s *Session, client *ssh.Client) {
+	defer m.watchWG.Done()
+	_ = client.Wait()
+	m.evictSessionIfCurrent(s)
+}
+
+func (m *Manager) evictSessionIfCurrent(s *Session) {
+	m.mu.Lock()
+	umap := m.sessions[s.UserID]
+	removed := false
+	if umap != nil && umap[s.ID] == s {
+		delete(umap, s.ID)
+		m.totalCount--
+		removed = true
+		if m.active[s.UserID] == s.ID {
+			delete(m.active, s.UserID)
+			for nextID := range umap {
+				m.active[s.UserID] = nextID
+				break
+			}
+		}
+		if len(umap) == 0 {
+			delete(m.sessions, s.UserID)
+		}
+	}
+	m.mu.Unlock()
+	if removed {
+		s.close()
+	}
 }
 
 // GetSession returns a session owned by userID.
@@ -746,11 +851,7 @@ func (m *Manager) ExecPrepared(cmdCtx context.Context, userID int64, sessionID, 
 	trimmed := strings.TrimSpace(command)
 
 	// Fast-path simple standalone cd so the inline SFTP browser stays synced.
-	if isSimpleCD(trimmed) {
-		target := strings.TrimSpace(strings.TrimPrefix(trimmed, "cd"))
-		if target == "" {
-			target = "~"
-		}
+	if target, ok := parseSimpleCD(trimmed); ok {
 		newCWD, cdErr := resolveRemoteCD(cmdCtx, client, cwd, target)
 		if cdErr != nil {
 			return &ExecResult{
@@ -793,7 +894,7 @@ func (m *Manager) ExecPrepared(cmdCtx context.Context, userID int64, sessionID, 
 
 	var waitErr error
 	canceled := false
-	ticker := time.NewTicker(400 * time.Millisecond)
+	ticker := time.NewTicker(600 * time.Millisecond)
 	defer ticker.Stop()
 
 	lastLen := 0
@@ -807,7 +908,12 @@ loop:
 			canceled = true
 			_ = sshSess.Signal(ssh.SIGTERM)
 			_ = sshSess.Close()
-			waitErr = <-done
+			grace := time.NewTimer(2 * time.Second)
+			select {
+			case waitErr = <-done:
+			case <-grace.C:
+			}
+			grace.Stop()
 			break loop
 		case <-ticker.C:
 			if onSnapshot != nil {
@@ -816,7 +922,7 @@ loop:
 					continue
 				}
 				lastLen = curLen
-				cur := redact.Sanitize(buf.String())
+				cur := redact.SanitizeTail(buf.String(), 32<<10)
 				if cur != lastSnap {
 					lastSnap = cur
 					onSnapshot(cur)
@@ -848,11 +954,32 @@ loop:
 	}, nil
 }
 
-func isSimpleCD(cmd string) bool {
-	if cmd != "cd" && !strings.HasPrefix(cmd, "cd ") && !strings.HasPrefix(cmd, "cd\t") {
-		return false
+func parseSimpleCD(cmd string) (string, bool) {
+	if cmd == "cd" {
+		return "~", true
 	}
-	return !strings.ContainsAny(cmd, ";|&\n`$")
+	if !strings.HasPrefix(cmd, "cd ") && !strings.HasPrefix(cmd, "cd\t") {
+		return "", false
+	}
+	target := strings.TrimSpace(cmd[2:])
+	if target == "" {
+		return "~", true
+	}
+	// Strip a single matching pair of outer quotes if no shell metacharacters appear inside.
+	if len(target) >= 2 && (target[0] == '"' || target[0] == '\'') && target[len(target)-1] == target[0] {
+		inner := target[1 : len(target)-1]
+		if strings.ContainsAny(inner, `"'`+"$`\\\n;&|") {
+			return "", false
+		}
+		if target[0] == '"' && strings.ContainsAny(inner, "*?[") {
+			return "", false
+		}
+		return inner, true
+	}
+	if strings.ContainsAny(target, ";|&\n`$<>*?[{}#\\()'\"") {
+		return "", false
+	}
+	return target, true
 }
 
 func resolveRemoteCD(ctx context.Context, client *ssh.Client, cwd, target string) (string, error) {

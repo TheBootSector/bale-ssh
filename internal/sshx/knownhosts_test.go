@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -83,5 +84,21 @@ func TestKnownHostsTOFUAndIsolation(t *testing.T) {
 	}
 	if err := reloaded.Check(100, hp, k1, ""); !errors.As(err, &unk) {
 		t.Fatalf("expected unknown after Forget, got %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(storePath))
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "known_hosts.json" {
+		t.Fatalf("expected no leftover temp files, got %v", entries)
+	}
+
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{bad json"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := NewKnownHostsStore(corruptPath); err == nil {
+		t.Fatalf("expected corrupt known_hosts JSON rejected")
 	}
 }

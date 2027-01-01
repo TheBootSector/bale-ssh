@@ -26,4 +26,10 @@ func TestBrowserStateTokensAndSanitize(t *testing.T) {
 	if _, err := SanitizeUploadName("bad\x00name"); err == nil {
 		t.Fatalf("expected NUL byte rejected")
 	}
+	if _, err := SanitizeUploadName("bad\nname"); err == nil {
+		t.Fatalf("expected newline rejected")
+	}
+	if _, err := SanitizeUploadName("bad\x7fname"); err == nil {
+		t.Fatalf("expected DEL control char rejected")
+	}
 }

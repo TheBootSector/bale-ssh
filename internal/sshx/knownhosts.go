@@ -159,7 +159,7 @@ func (s *KnownHostsStore) HostKeyCallback(userID int64, hostPort string, expecte
 }
 
 func (s *KnownHostsStore) load() error {
-	data, err := os.ReadFile(s.persistPath)
+	data, err := os.ReadFile(filepath.Clean(s.persistPath))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -191,12 +191,35 @@ func (s *KnownHostsStore) saveLocked() error {
 	if err != nil {
 		return fmt.Errorf("marshal known_hosts: %w", err)
 	}
-	tmp := s.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".known_hosts-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create known_hosts temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return fmt.Errorf("chmod known_hosts temp file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
 		return fmt.Errorf("write known_hosts temp file: %w", err)
 	}
-	if err := os.Rename(tmp, s.persistPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return fmt.Errorf("sync known_hosts temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("close known_hosts temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.persistPath); err != nil {
+		cleanupTmp()
 		return fmt.Errorf("replace known_hosts file: %w", err)
 	}
 	return nil

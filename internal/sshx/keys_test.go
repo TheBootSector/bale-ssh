@@ -2,6 +2,7 @@ package sshx
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 	"time"
 )
@@ -54,5 +55,30 @@ func TestZeroBytes(t *testing.T) {
 	ZeroBytes(secret)
 	if !bytes.Equal(secret, make([]byte, len(secret))) {
 		t.Fatalf("expected buffer zeroed, got %q", secret)
+	}
+}
+
+func TestEphemeralKeyConcurrentSignerAndWipe(t *testing.T) {
+	k, err := GenerateEd25519()
+	if err != nil {
+		t.Fatalf("GenerateEd25519: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if _, cleanup, err := k.Signer(); err == nil {
+					cleanup()
+				}
+			}
+		}()
+	}
+	time.Sleep(time.Millisecond)
+	k.Wipe()
+	wg.Wait()
+	if _, _, err := k.Signer(); err == nil {
+		t.Fatalf("expected Signer rejected after Wipe")
 	}
 }
