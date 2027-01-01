@@ -51,6 +51,19 @@ func TestWebhookHandler(t *testing.T) {
 		t.Fatalf("expected update_id 42, got %d", got.Load())
 	}
 
+	// Wait drains async handler deterministically.
+	var drained atomic.Bool
+	hw := NewWebhookHandler("/wh/0123456789abcdef0123456789abcdef", func(_ Update) {
+		time.Sleep(40 * time.Millisecond)
+		drained.Store(true)
+	})
+	rec = httptest.NewRecorder()
+	hw.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wh/0123456789abcdef0123456789abcdef", bytes.NewReader([]byte(`{"update_id":99}`))))
+	hw.Wait()
+	if !drained.Load() {
+		t.Fatalf("expected WebhookHandler.Wait to wait for callback completion")
+	}
+
 	// Oversized body -> 413
 	big := bytes.Repeat([]byte("a"), maxWebhookBodyBytes+10)
 	rec = httptest.NewRecorder()

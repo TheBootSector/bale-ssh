@@ -51,6 +51,9 @@ func (p *Poller) Run(ctx context.Context) error {
 			var apiErr *APIError
 			if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
 				wait = time.Duration(apiErr.RetryAfter) * time.Second
+				if wait > 60*time.Second {
+					wait = 60 * time.Second
+				}
 			} else {
 				backoff *= 2
 				if backoff > maxBackoff {

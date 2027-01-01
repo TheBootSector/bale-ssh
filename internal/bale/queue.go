@@ -14,8 +14,8 @@ const (
 )
 
 // tokenBucket is a minimal dependency-free token bucket limiter.
+// Access is synchronized by Queue.mu.
 type tokenBucket struct {
-	mu       sync.Mutex
 	rate     float64
 	burst    float64
 	tokens   float64
@@ -37,10 +37,7 @@ func newTokenBucket(rate float64, burst int) *tokenBucket {
 	}
 }
 
-func (b *tokenBucket) waitDuration(now time.Time) time.Duration {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
+func (b *tokenBucket) refill(now time.Time) {
 	elapsed := now.Sub(b.lastTime).Seconds()
 	if elapsed > 0 {
 		b.tokens += elapsed * b.rate
@@ -49,12 +46,14 @@ func (b *tokenBucket) waitDuration(now time.Time) time.Duration {
 		}
 		b.lastTime = now
 	}
+}
+
+func (b *tokenBucket) neededWait(now time.Time) time.Duration {
+	b.refill(now)
 	if b.tokens >= 1.0 {
-		b.tokens -= 1.0
 		return 0
 	}
 	deficit := 1.0 - b.tokens
-	b.tokens = 0
 	return time.Duration(deficit / b.rate * float64(time.Second))
 }
 
@@ -139,9 +138,16 @@ func (q *Queue) Close() {
 
 // Do executes fn respecting global/per-user rate limits and 429 retry_after backoff.
 func (q *Queue) Do(ctx context.Context, userID int64, fn func(context.Context) error) error {
+	return q.do(ctx, userID, nil, fn)
+}
+
+func (q *Queue) do(ctx context.Context, userID int64, isStale func() bool, fn func(context.Context) error) error {
 	for attempt := 0; attempt <= maxRateLimitRetries; attempt++ {
 		if err := q.waitTurn(ctx, userID); err != nil {
 			return err
+		}
+		if isStale != nil && isStale() {
+			return nil
 		}
 		err := fn(ctx)
 		if err == nil {
@@ -149,6 +155,9 @@ func (q *Queue) Do(ctx context.Context, userID int64, fn func(context.Context) e
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && (apiErr.HTTPStatus == 429 || apiErr.Code == 429) {
+			if isStale != nil && isStale() {
+				return nil
+			}
 			wait := time.Duration(apiErr.RetryAfter) * time.Second
 			if wait <= 0 {
 				wait = time.Duration(attempt+1) * 2 * time.Second
@@ -191,30 +200,38 @@ func (q *Queue) waitTurn(ctx context.Context, userID int64) error {
 			ub = newTokenBucket(q.perUserRate, q.perUserBurst)
 			q.userBuckets[userID] = ub
 		}
+
+		// Reserve global and per-user tokens atomically so a rate-limited user
+		// never consumes and wastes a global token while sleeping.
+		if wait == 0 {
+			gWait := q.globalBucket.neededWait(now)
+			var uWait time.Duration
+			if ub != nil {
+				uWait = ub.neededWait(now)
+			}
+			if gWait == 0 && uWait == 0 {
+				q.globalBucket.tokens -= 1.0
+				if ub != nil {
+					ub.tokens -= 1.0
+				}
+				q.mu.Unlock()
+				return nil
+			}
+			if gWait > wait {
+				wait = gWait
+			}
+			if uWait > wait {
+				wait = uWait
+			}
+		}
 		q.mu.Unlock()
 
-		if wait > 0 {
-			if err := sleepCtx(ctx, wait); err != nil {
-				return err
-			}
-			continue
+		if wait <= 0 {
+			wait = time.Millisecond
 		}
-
-		if d := q.globalBucket.waitDuration(now); d > wait {
-			wait = d
+		if err := sleepCtx(ctx, wait); err != nil {
+			return err
 		}
-		if ub != nil {
-			if d := ub.waitDuration(now); d > wait {
-				wait = d
-			}
-		}
-		if wait > 0 {
-			if err := sleepCtx(ctx, wait); err != nil {
-				return err
-			}
-			continue
-		}
-		return nil
 	}
 }
 
@@ -241,9 +258,7 @@ func (q *Queue) cleanupUserStateLocked(now time.Time) {
 		}
 	}
 	for uid, ub := range q.userBuckets {
-		ub.mu.Lock()
 		idle := now.Sub(ub.lastTime) > queueIdleEntryTTL
-		ub.mu.Unlock()
 		if idle {
 			if _, cooling := q.userCooldown[uid]; !cooling {
 				delete(q.userBuckets, uid)
@@ -311,6 +326,7 @@ func (q *Queue) runScheduledEdit(key EditKey, userID int64, gen uint64) {
 		return
 	}
 	fn := slot.pending
+	mySeq := slot.seq
 	slot.pending = nil
 	slot.timer = nil
 	slot.timerGen++
@@ -319,7 +335,12 @@ func (q *Queue) runScheduledEdit(key EditKey, userID int64, gen uint64) {
 	q.editMu.Unlock()
 
 	defer q.wg.Done()
-	_ = q.Do(q.baseCtx, userID, fn)
+	isStale := func() bool {
+		q.editMu.Lock()
+		defer q.editMu.Unlock()
+		return q.closed || q.editSlots[key] != slot || slot.seq != mySeq
+	}
+	_ = q.do(q.baseCtx, userID, isStale, fn)
 }
 
 // FlushEdit cancels any queued debounced edit for key and executes fn after respecting

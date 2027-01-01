@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 )
 
 const (
@@ -19,6 +20,12 @@ type WebhookHandler struct {
 	secretPath []byte
 	onUpdate   func(Update)
 	sem        chan struct{}
+	wg         sync.WaitGroup
+}
+
+// Wait blocks until all accepted asynchronous webhook update callbacks return.
+func (h *WebhookHandler) Wait() {
+	h.wg.Wait()
 }
 
 // NewWebhookHandler constructs an http.Handler listening on secretPath and /healthz.
@@ -73,7 +80,9 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.onUpdate != nil {
 		select {
 		case h.sem <- struct{}{}:
+			h.wg.Add(1)
 			go func() {
+				defer h.wg.Done()
 				defer func() { <-h.sem }()
 				h.onUpdate(upd)
 			}()

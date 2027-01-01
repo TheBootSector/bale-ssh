@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,11 +20,16 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(logger); err != nil {
+		logger.Error("gateway exited with error", "err", err)
+		os.Exit(1)
+	}
+}
 
+func run(logger *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
-		logger.Error("configuration error", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("configuration error: %w", err)
 	}
 
 	baleClient, err := bale.NewClient(bale.ClientOptions{
@@ -33,8 +39,7 @@ func main() {
 		ForceIPv4: cfg.ForceIPv4,
 	})
 	if err != nil {
-		logger.Error("failed to initialize Bale client", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize Bale client: %w", err)
 	}
 
 	sshMgr, err := sshx.NewManager(sshx.ManagerConfig{
@@ -48,8 +53,7 @@ func main() {
 		KnownHostsFile:  cfg.KnownHostsFile,
 	})
 	if err != nil {
-		logger.Error("failed to initialize SSH manager", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize SSH manager: %w", err)
 	}
 	defer sshMgr.Close()
 
@@ -88,6 +92,7 @@ func main() {
 		}
 	}
 
+	var runErr error
 	switch cfg.UpdateMode {
 	case "polling":
 		// Clear any previously registered webhook so getUpdates works cleanly.
@@ -100,7 +105,7 @@ func main() {
 		poller := bale.NewPoller(baleClient, logger, dispatch)
 		logger.Info("starting long polling", "allow_private_lan", cfg.AllowPrivateLAN, "idle_timeout", cfg.IdleTimeout)
 		if err := poller.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Error("poller exited with error", "err", err)
+			runErr = fmt.Errorf("poller exited: %w", err)
 		}
 
 	case "webhook":
@@ -108,8 +113,7 @@ func main() {
 		setCtx, setCancel := context.WithTimeout(ctx, 10*time.Second)
 		if err := baleClient.SetWebhook(setCtx, webhookURL); err != nil {
 			setCancel()
-			logger.Error("setWebhook failed", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("setWebhook: %w", err)
 		}
 		setCancel()
 
@@ -125,7 +129,9 @@ func main() {
 			IdleTimeout:       60 * time.Second,
 		}
 
+		srvDone := make(chan struct{})
 		go func() {
+			defer close(srvDone)
 			<-ctx.Done()
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer shutCancel()
@@ -134,11 +140,16 @@ func main() {
 
 		logger.Info("starting webhook server", "addr", cfg.WebhookListenAddr, "allow_private_lan", cfg.AllowPrivateLAN)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("webhook server error", "err", err)
-			os.Exit(1)
+			runErr = fmt.Errorf("webhook server: %w", err)
+			stop()
 		}
+		stop()
+		<-srvDone
+		// Wait for detached webhook callbacks before waiting on dispatched workers.
+		handler.Wait()
 	}
 
 	wg.Wait()
 	logger.Info("bale-ssh shut down cleanly; RAM credentials wiped")
+	return runErr
 }

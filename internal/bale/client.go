@@ -215,11 +215,23 @@ func parseRetryAfterHeader(raw string) int {
 	if raw == "" {
 		return 0
 	}
-	secs, err := strconv.Atoi(raw)
-	if err != nil || secs <= 0 {
-		return 0
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return secs
 	}
-	return secs
+	if when, err := http.ParseTime(raw); err == nil {
+		secs := int(time.Until(when).Seconds() + 0.999)
+		if secs <= 0 {
+			return 0
+		}
+		if secs > 300 {
+			secs = 300
+		}
+		return secs
+	}
+	return 0
 }
 
 // GetMe fetches the bot's own profile.
@@ -296,8 +308,9 @@ func (c *Client) EditMessageText(ctx context.Context, req EditMessageTextRequest
 		return nil, err
 	}
 	var msg Message
-	if len(apiResp.Result) > 0 && apiResp.Result[0] == '{' {
-		_ = json.Unmarshal(apiResp.Result, &msg)
+	trimmed := bytes.TrimSpace(apiResp.Result)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		_ = json.Unmarshal(trimmed, &msg)
 	}
 	if msg.MessageID == 0 {
 		msg.MessageID = req.MessageID
@@ -456,7 +469,10 @@ func validateFilePath(fp string) error {
 	if fp == "" {
 		return errors.New("empty file_path from getFile")
 	}
-	if strings.Contains(fp, "..") || strings.Contains(fp, "\\") || strings.Contains(fp, "://") {
+	lower := strings.ToLower(fp)
+	if strings.Contains(fp, "..") || strings.Contains(lower, "%2e") ||
+		strings.Contains(fp, "\\") || strings.Contains(fp, "://") ||
+		strings.ContainsAny(fp, "?#\r\n\x00") {
 		return errors.New("unsafe file_path rejected")
 	}
 	cleaned := path.Clean("/" + fp)
