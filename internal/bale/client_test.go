@@ -105,3 +105,22 @@ func TestCallbackDataLimitAndTokenScrubbing(t *testing.T) {
 		t.Fatalf("bot token leaked in error: %v", err)
 	}
 }
+
+func TestRetryAfterHeaderFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"slow down"}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientOptions{Token: "123:SECRET_TOKEN", APIBase: srv.URL, ForceIPv4: false})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = c.GetMe(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 7 {
+		t.Fatalf("expected RetryAfter=7 from header fallback, got %v", err)
+	}
+}

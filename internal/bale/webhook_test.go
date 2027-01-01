@@ -50,4 +50,19 @@ func TestWebhookHandler(t *testing.T) {
 	if got.Load() != 42 {
 		t.Fatalf("expected update_id 42, got %d", got.Load())
 	}
+
+	// Oversized body -> 413
+	big := bytes.Repeat([]byte("a"), maxWebhookBodyBytes+10)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wh/0123456789abcdef0123456789abcdef", bytes.NewReader(big)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", rec.Code)
+	}
+
+	// Malformed JSON -> 400
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wh/0123456789abcdef0123456789abcdef", bytes.NewReader([]byte(`{bad`))))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed json status = %d, want 400", rec.Code)
+	}
 }

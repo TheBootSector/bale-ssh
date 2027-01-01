@@ -82,3 +82,52 @@ func TestQueueEditDebounceCoalesces(t *testing.T) {
 		t.Fatalf("expected >= ~1.2s debounce spacing, got %v", time.Since(start))
 	}
 }
+
+func TestQueueCleanupAndClosedFlush(t *testing.T) {
+	q := NewQueue(100, 100, 10, 1200*time.Millisecond)
+	old := time.Now().Add(-2 * queueIdleEntryTTL)
+
+	q.mu.Lock()
+	q.userBuckets[42] = &tokenBucket{rate: 1, burst: 1, tokens: 1, lastTime: old}
+	q.userCooldown[42] = old
+	q.lastCleanup = old
+	q.cleanupUserStateLocked(time.Now())
+	_, bucketExists := q.userBuckets[42]
+	_, coolExists := q.userCooldown[42]
+	q.mu.Unlock()
+	if bucketExists || coolExists {
+		t.Fatalf("expected idle user bucket and expired cooldown evicted")
+	}
+
+	key := EditKey{ChatID: 1, MessageID: 2}
+	var ran atomic.Bool
+	q.editMu.Lock()
+	q.editSlots[key] = &editSlot{
+		timerGen: 2,
+		pending: func(_ context.Context) error {
+			ran.Store(true)
+			return nil
+		},
+	}
+	q.editMu.Unlock()
+	// Stale timer callback from generation 1 must not execute generation 2's pending edit.
+	q.runScheduledEdit(key, 1, 1)
+	if ran.Load() {
+		t.Fatalf("stale timer generation fired newer pending edit")
+	}
+
+	q.editMu.Lock()
+	q.editSlots[key] = &editSlot{lastSent: old}
+	q.lastEditCleanup = old
+	q.cleanupEditSlotsLocked(time.Now())
+	_, slotExists := q.editSlots[key]
+	q.editMu.Unlock()
+	if slotExists {
+		t.Fatalf("expected idle edit slot evicted")
+	}
+
+	q.Close()
+	if err := q.FlushEdit(context.Background(), key, 1, func(_ context.Context) error { return nil }); err != context.Canceled {
+		t.Fatalf("expected context.Canceled from closed queue FlushEdit, got %v", err)
+	}
+}

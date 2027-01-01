@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type Client struct {
 	apiBase    string
 	httpClient *http.Client
 	pollClient *http.Client
+	fileClient *http.Client
 }
 
 // NewClient constructs a Bale Bot API client tuned for IPv4 + HTTP/1.1 with optional PROXY_URL.
@@ -65,6 +67,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		pollClient: &http.Client{
 			Transport: transport,
 			Timeout:   45 * time.Second,
+		},
+		fileClient: &http.Client{
+			Transport: transport,
+			Timeout:   2 * time.Minute,
 		},
 	}, nil
 }
@@ -177,6 +183,7 @@ func (c *Client) decodeResponse(method string, resp *http.Response) (*APIRespons
 				Method:      method,
 				HTTPStatus:  resp.StatusCode,
 				Description: fmt.Sprintf("HTTP %d", resp.StatusCode),
+				RetryAfter:  parseRetryAfterHeader(resp.Header.Get("Retry-After")),
 			}
 		}
 		return nil, fmt.Errorf("decode %s response: %w", method, err)
@@ -186,6 +193,9 @@ func (c *Client) decodeResponse(method string, resp *http.Response) (*APIRespons
 		retryAfter := 0
 		if apiResp.Parameters != nil {
 			retryAfter = apiResp.Parameters.RetryAfter
+		}
+		if retryAfter == 0 {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		}
 		desc := strings.ReplaceAll(apiResp.Description, c.token, "[BOT_TOKEN]")
 		return nil, &APIError{
@@ -198,6 +208,18 @@ func (c *Client) decodeResponse(method string, resp *http.Response) (*APIRespons
 	}
 
 	return &apiResp, nil
+}
+
+func parseRetryAfterHeader(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return secs
 }
 
 // GetMe fetches the bot's own profile.
@@ -359,7 +381,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, filename string
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.fileClient.Do(req)
 	if err != nil {
 		return nil, c.sanitizeErr(err)
 	}
@@ -406,7 +428,7 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string, maxBytes int
 		return nil, c.sanitizeErr(err)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.fileClient.Do(req)
 	if err != nil {
 		return nil, c.sanitizeErr(err)
 	}

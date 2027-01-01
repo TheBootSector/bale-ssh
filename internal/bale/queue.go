@@ -7,7 +7,11 @@ import (
 	"time"
 )
 
-const maxRateLimitRetries = 3
+const (
+	maxRateLimitRetries = 3
+	queueCleanupEvery   = 5 * time.Minute
+	queueIdleEntryTTL   = 30 * time.Minute
+)
 
 // tokenBucket is a minimal dependency-free token bucket limiter.
 type tokenBucket struct {
@@ -63,6 +67,7 @@ type EditKey struct {
 type editSlot struct {
 	lastSent time.Time
 	seq      uint64
+	timerGen uint64
 	timer    *time.Timer
 	pending  func(context.Context) error
 }
@@ -79,13 +84,15 @@ type Queue struct {
 	userBuckets   map[int64]*tokenBucket
 	userCooldown  map[int64]time.Time
 	globalCoolEnd time.Time
+	lastCleanup   time.Time
 
-	editMu    sync.Mutex
-	editSlots map[EditKey]*editSlot
-	closed    bool
-	baseCtx   context.Context
-	cancelAll context.CancelFunc
-	wg        sync.WaitGroup
+	editMu          sync.Mutex
+	editSlots       map[EditKey]*editSlot
+	lastEditCleanup time.Time
+	closed          bool
+	baseCtx         context.Context
+	cancelAll       context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 // NewQueue constructs a rate-limiting outbound queue.
@@ -98,16 +105,19 @@ func NewQueue(globalRate, perUserRate float64, perUserBurst int, editDebounce ti
 		globalBurst = 5
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
 	return &Queue{
-		globalBucket: newTokenBucket(globalRate, globalBurst),
-		perUserRate:  perUserRate,
-		perUserBurst: perUserBurst,
-		editDebounce: editDebounce,
-		userBuckets:  make(map[int64]*tokenBucket),
-		userCooldown: make(map[int64]time.Time),
-		editSlots:    make(map[EditKey]*editSlot),
-		baseCtx:      ctx,
-		cancelAll:    cancel,
+		globalBucket:    newTokenBucket(globalRate, globalBurst),
+		perUserRate:     perUserRate,
+		perUserBurst:    perUserBurst,
+		editDebounce:    editDebounce,
+		userBuckets:     make(map[int64]*tokenBucket),
+		userCooldown:    make(map[int64]time.Time),
+		lastCleanup:     now,
+		editSlots:       make(map[EditKey]*editSlot),
+		lastEditCleanup: now,
+		baseCtx:         ctx,
+		cancelAll:       cancel,
 	}
 }
 
@@ -163,6 +173,7 @@ func (q *Queue) waitTurn(ctx context.Context, userID int64) error {
 		var wait time.Duration
 
 		q.mu.Lock()
+		q.cleanupUserStateLocked(now)
 		if d := q.globalCoolEnd.Sub(now); d > wait {
 			wait = d
 		}
@@ -219,6 +230,40 @@ func (q *Queue) recordCooldown(userID int64, d time.Duration) {
 	}
 }
 
+func (q *Queue) cleanupUserStateLocked(now time.Time) {
+	if now.Sub(q.lastCleanup) < queueCleanupEvery {
+		return
+	}
+	q.lastCleanup = now
+	for uid, cd := range q.userCooldown {
+		if !cd.After(now) {
+			delete(q.userCooldown, uid)
+		}
+	}
+	for uid, ub := range q.userBuckets {
+		ub.mu.Lock()
+		idle := now.Sub(ub.lastTime) > queueIdleEntryTTL
+		ub.mu.Unlock()
+		if idle {
+			if _, cooling := q.userCooldown[uid]; !cooling {
+				delete(q.userBuckets, uid)
+			}
+		}
+	}
+}
+
+func (q *Queue) cleanupEditSlotsLocked(now time.Time) {
+	if now.Sub(q.lastEditCleanup) < queueCleanupEvery {
+		return
+	}
+	q.lastEditCleanup = now
+	for key, slot := range q.editSlots {
+		if slot.timer == nil && slot.pending == nil && now.Sub(slot.lastSent) > queueIdleEntryTTL {
+			delete(q.editSlots, key)
+		}
+	}
+}
+
 // ScheduleEdit coalesces rapid updates to the same card message, ensuring edits
 // are sent no more frequently than editDebounce (>= 1200ms).
 func (q *Queue) ScheduleEdit(key EditKey, userID int64, fn func(context.Context) error) {
@@ -227,6 +272,7 @@ func (q *Queue) ScheduleEdit(key EditKey, userID int64, fn func(context.Context)
 	if q.closed {
 		return
 	}
+	q.cleanupEditSlotsLocked(time.Now())
 
 	slot := q.editSlots[key]
 	if slot == nil {
@@ -244,21 +290,21 @@ func (q *Queue) ScheduleEdit(key EditKey, userID int64, fn func(context.Context)
 	if wait < 0 {
 		wait = 0
 	}
-	seq := slot.seq
+	gen := slot.timerGen
 	slot.timer = time.AfterFunc(wait, func() {
-		q.runScheduledEdit(key, userID, seq)
+		q.runScheduledEdit(key, userID, gen)
 	})
 }
 
-func (q *Queue) runScheduledEdit(key EditKey, userID int64, _ uint64) {
+func (q *Queue) runScheduledEdit(key EditKey, userID int64, gen uint64) {
 	q.editMu.Lock()
 	if q.closed {
 		q.editMu.Unlock()
 		return
 	}
 	slot := q.editSlots[key]
-	if slot == nil || slot.pending == nil {
-		if slot != nil {
+	if slot == nil || slot.pending == nil || slot.timerGen != gen {
+		if slot != nil && slot.timerGen == gen {
 			slot.timer = nil
 		}
 		q.editMu.Unlock()
@@ -267,6 +313,7 @@ func (q *Queue) runScheduledEdit(key EditKey, userID int64, _ uint64) {
 	fn := slot.pending
 	slot.pending = nil
 	slot.timer = nil
+	slot.timerGen++
 	slot.lastSent = time.Now()
 	q.wg.Add(1)
 	q.editMu.Unlock()
@@ -279,12 +326,18 @@ func (q *Queue) runScheduledEdit(key EditKey, userID int64, _ uint64) {
 // the minimum editDebounce window (unless superseded by a newer edit).
 func (q *Queue) FlushEdit(ctx context.Context, key EditKey, userID int64, fn func(context.Context) error) error {
 	q.editMu.Lock()
+	if q.closed {
+		q.editMu.Unlock()
+		return context.Canceled
+	}
+	q.cleanupEditSlotsLocked(time.Now())
 	slot := q.editSlots[key]
 	if slot == nil {
 		slot = &editSlot{}
 		q.editSlots[key] = slot
 	}
 	slot.seq++
+	slot.timerGen++
 	mySeq := slot.seq
 	if slot.timer != nil {
 		slot.timer.Stop()
