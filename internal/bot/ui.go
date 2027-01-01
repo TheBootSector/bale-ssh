@@ -83,7 +83,7 @@ func authMethodView(target string, hasKey bool) (string, *bale.InlineKeyboardMar
 		keyLabel = "Generate Ed25519 Key"
 	}
 	text := strings.Join([]string{
-		"*Connect to " + target + "*",
+		"*Connect to " + inlineCode(target) + "*",
 		"",
 		"Choose an authentication method:",
 		"• Ed25519 Key avoids sending secrets in chat.",
@@ -127,9 +127,13 @@ func buildTOFUView(tid, hostPort, keyType, fingerprint string) (string, *bale.In
 	return text, markup
 }
 
+func sessCB(sessionID, action string) string {
+	return "s:" + sessionID + ":" + action
+}
+
 func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKeyboardMarkup) {
-	header := fmt.Sprintf("*Connected* — `%s` (%d items · %s)\n`%s` · %s",
-		page.Dir, page.TotalItems, page.Sort.Label(), sess.Target(), sess.AuthMethod)
+	header := fmt.Sprintf("*Connected* — %s (%d items · %s)\n%s · %s",
+		inlineCode(page.Dir), page.TotalItems, page.Sort.Label(), inlineCode(sess.Target()), sess.AuthMethod)
 	if page.TotalItems == 0 {
 		header += "\n\n(empty directory)"
 	}
@@ -138,10 +142,10 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 	var curRow []bale.InlineKeyboardButton
 	for _, entry := range page.Entries {
 		label := truncateLabel(entry.Name, 20)
-		cb := fmt.Sprintf("fi:%d", entry.Token)
+		cb := sessCB(sess.ID, fmt.Sprintf("fi:%d", entry.Token))
 		if entry.IsDir {
 			label = "📁 " + label + "/"
-			cb = fmt.Sprintf("cd:%d", entry.Token)
+			cb = sessCB(sess.ID, fmt.Sprintf("cd:%d", entry.Token))
 		} else {
 			if redact.IsEnvFilename(entry.Name) {
 				label = "🔒 " + label
@@ -162,9 +166,9 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 	// Navigation row.
 	nextSort := page.Sort.Next()
 	rows = append(rows, []bale.InlineKeyboardButton{
-		{Text: "Up", CallbackData: "up"},
-		{Text: "Sort: " + page.Sort.Label(), CallbackData: "srt:" + string(nextSort)},
-		{Text: "Refresh", CallbackData: "ref"},
+		{Text: "Up", CallbackData: sessCB(sess.ID, "up")},
+		{Text: "Sort: " + page.Sort.Label(), CallbackData: sessCB(sess.ID, "srt:"+string(nextSort))},
+		{Text: "Refresh", CallbackData: sessCB(sess.ID, "ref")},
 	})
 
 	// Pagination row when needed.
@@ -173,7 +177,7 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 		if page.Page > 0 {
 			pgRow = append(pgRow, bale.InlineKeyboardButton{
 				Text:         "Prev",
-				CallbackData: fmt.Sprintf("pg:%d", page.Page-1),
+				CallbackData: sessCB(sess.ID, fmt.Sprintf("pg:%d", page.Page-1)),
 			})
 		}
 		pgRow = append(pgRow, bale.InlineKeyboardButton{
@@ -183,7 +187,7 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 		if page.Page+1 < page.TotalPages {
 			pgRow = append(pgRow, bale.InlineKeyboardButton{
 				Text:         "Next",
-				CallbackData: fmt.Sprintf("pg:%d", page.Page+1),
+				CallbackData: sessCB(sess.ID, fmt.Sprintf("pg:%d", page.Page+1)),
 			})
 		}
 		rows = append(rows, pgRow)
@@ -191,23 +195,23 @@ func browserView(sess *sshx.Session, page *sshx.DirPage) (string, *bale.InlineKe
 
 	// Session action row.
 	rows = append(rows, []bale.InlineKeyboardButton{
-		{Text: "Upload Here", CallbackData: "upl", Style: "primary"},
+		{Text: "Upload Here", CallbackData: sessCB(sess.ID, "upl"), Style: "primary"},
 		{Text: "Sessions", CallbackData: "slist"},
-		{Text: "Disconnect", CallbackData: "disc", Style: "danger"},
+		{Text: "Disconnect", CallbackData: sessCB(sess.ID, "disc"), Style: "danger"},
 	})
 
 	return output.Clamp(header, 4000), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func fileInfoView(fullPath string, token int, size int64) (string, *bale.InlineKeyboardMarkup) {
+func fileInfoView(sessionID, fullPath string, token int, size int64) (string, *bale.InlineKeyboardMarkup) {
 	lines := []string{
 		"*File Details*",
 		"",
-		"Path: " + fullPath,
+		"Path: " + inlineCode(fullPath),
 		fmt.Sprintf("Size: %s", formatBytes(size)),
 	}
 	if redact.IsPrivateKeyFilename(fullPath) {
-		lines = append(lines, "", "Download blocked: private keys cannot be sent over non-E2EE chat.")
+		lines = append(lines, "", "Download blocked: private keys and credential files cannot be sent over non-E2EE chat.")
 	} else if redact.IsEnvFilename(fullPath) {
 		lines = append(lines, "", "Note: .env values will be redacted before transmission.")
 	}
@@ -216,11 +220,11 @@ func fileInfoView(fullPath string, token int, size int64) (string, *bale.InlineK
 	if !redact.IsPrivateKeyFilename(fullPath) {
 		actionRow = append(actionRow, bale.InlineKeyboardButton{
 			Text:         "Preview",
-			CallbackData: fmt.Sprintf("vw:%d", token),
+			CallbackData: sessCB(sessionID, fmt.Sprintf("vw:%d", token)),
 		})
 		actionRow = append(actionRow, bale.InlineKeyboardButton{
 			Text:         "Download",
-			CallbackData: fmt.Sprintf("dl:%d", token),
+			CallbackData: sessCB(sessionID, fmt.Sprintf("dl:%d", token)),
 			Style:        "primary",
 		})
 	}
@@ -229,7 +233,7 @@ func fileInfoView(fullPath string, token int, size int64) (string, *bale.InlineK
 		rows = append(rows, actionRow)
 	}
 	rows = append(rows, []bale.InlineKeyboardButton{
-		{Text: "Back to Files", CallbackData: "back"},
+		{Text: "Back to Files", CallbackData: sessCB(sessionID, "back")},
 	})
 	return strings.Join(lines, "\n"), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -239,12 +243,12 @@ func runningView(sess *sshx.Session, cmd string, snapshot string) (string, *bale
 	if body == "" {
 		body = "(waiting for output...)"
 	}
-	text := fmt.Sprintf("*Running* on `%s` (`%s`)\n`$ %s`\n\n%s",
-		sess.Target(), sess.CWD(), truncateLabel(cmd, 120), codeBlock(body))
+	text := fmt.Sprintf("*Running* on %s (%s)\n%s\n\n%s",
+		inlineCode(sess.Target()), inlineCode(sess.CWD()), inlineCode("$ "+truncateLabel(cmd, 120)), codeBlock(body))
 	markup := &bale.InlineKeyboardMarkup{
 		InlineKeyboard: [][]bale.InlineKeyboardButton{
 			{
-				{Text: "Cancel Command", CallbackData: "ccmd", Style: "danger"},
+				{Text: "Cancel Command", CallbackData: sessCB(sess.ID, "ccmd"), Style: "danger"},
 			},
 		},
 	}
@@ -270,7 +274,7 @@ func commandOutputView(sess *sshx.Session, cached *outputCache, pageIdx int) (st
 		body = "(no output)"
 	}
 
-	header := fmt.Sprintf("*%s* (%s)\n`$ %s`", sess.Target(), status, truncateLabel(cached.Command, 120))
+	header := fmt.Sprintf("%s (%s)\n%s", inlineCode(sess.Target()), status, inlineCode("$ "+truncateLabel(cached.Command, 120)))
 	if len(cached.Paginated.Pages) > 1 {
 		header += fmt.Sprintf("\nPage %d/%d", pageIdx+1, len(cached.Paginated.Pages))
 	}
@@ -282,7 +286,7 @@ func commandOutputView(sess *sshx.Session, cached *outputCache, pageIdx int) (st
 		if pageIdx > 0 {
 			pgRow = append(pgRow, bale.InlineKeyboardButton{
 				Text:         "Prev",
-				CallbackData: fmt.Sprintf("opg:%d", pageIdx-1),
+				CallbackData: sessCB(sess.ID, fmt.Sprintf("opg:%d", pageIdx-1)),
 			})
 		}
 		pgRow = append(pgRow, bale.InlineKeyboardButton{
@@ -292,23 +296,23 @@ func commandOutputView(sess *sshx.Session, cached *outputCache, pageIdx int) (st
 		if pageIdx+1 < len(cached.Paginated.Pages) {
 			pgRow = append(pgRow, bale.InlineKeyboardButton{
 				Text:         "Next",
-				CallbackData: fmt.Sprintf("opg:%d", pageIdx+1),
+				CallbackData: sessCB(sess.ID, fmt.Sprintf("opg:%d", pageIdx+1)),
 			})
 		}
 		rows = append(rows, pgRow)
 	}
 	actionRow := []bale.InlineKeyboardButton{
-		{Text: "Files", CallbackData: "back", Style: "primary"},
+		{Text: "Files", CallbackData: sessCB(sess.ID, "back"), Style: "primary"},
 	}
 	if cached.Paginated.FullText != "" {
 		actionRow = append(actionRow, bale.InlineKeyboardButton{
 			Text:         "Download .log",
-			CallbackData: "olog",
+			CallbackData: sessCB(sess.ID, "olog"),
 		})
 	}
 	actionRow = append(actionRow, bale.InlineKeyboardButton{
 		Text:         "Disconnect",
-		CallbackData: "disc",
+		CallbackData: sessCB(sess.ID, "disc"),
 		Style:        "danger",
 	})
 	rows = append(rows, actionRow)
@@ -326,15 +330,20 @@ func sessionsView(sessions []*sshx.Session, activeID string) (string, *bale.Inli
 	for _, s := range sessions {
 		marker := " "
 		if s.ID == activeID {
-			marker = "*"
+			marker = "▶"
 		}
-		lines = append(lines, fmt.Sprintf("%s #%s %s (%s)", marker, s.ID, s.Target(), s.CWD()))
+		lines = append(lines, fmt.Sprintf("%s #%s %s (%s)", marker, s.ID, inlineCode(s.Target()), inlineCode(s.CWD())))
 		rows = append(rows, []bale.InlineKeyboardButton{
 			{Text: "Use #" + s.ID, CallbackData: "ses:" + s.ID, Style: "primary"},
 			{Text: "Close #" + s.ID, CallbackData: "cls:" + s.ID, Style: "danger"},
 		})
 	}
 	return strings.Join(lines, "\n"), &bale.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func inlineCode(s string) string {
+	safe := strings.NewReplacer("`", "'", "\r", " ", "\n", " ").Replace(s)
+	return "`" + safe + "`"
 }
 
 func codeBlock(s string) string {
@@ -352,6 +361,14 @@ func truncateLabel(s string, maxRunes int) string {
 		return string(r[:maxRunes])
 	}
 	return string(r[:maxRunes-1]) + "…"
+}
+
+func truncateOutputHead(s string, maxRunes int) string {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxRunes]) + "\n…"
 }
 
 func truncateOutputTail(s string, maxRunes int) string {

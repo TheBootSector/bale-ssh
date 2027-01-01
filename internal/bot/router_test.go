@@ -186,3 +186,140 @@ func TestCodeBlockEscapesTripleBackticks(t *testing.T) {
 		t.Fatalf("inner text must not contain raw triple backticks: %q", inner)
 	}
 }
+
+func TestSessionCallbackAndFormattingHelpers(t *testing.T) {
+	cb := sessCB("12345", "cd:99")
+	if len(cb) > bale.MaxCallbackDataBytes {
+		t.Fatalf("callback_data exceeded 64 bytes: %d", len(cb))
+	}
+	sid, action := parseSessionCB(cb)
+	if sid != "12345" || action != "cd:99" {
+		t.Fatalf("parseSessionCB(%q) = (%q, %q)", cb, sid, action)
+	}
+	if sid, action := parseSessionCB("back"); sid != "" || action != "back" {
+		t.Fatalf("expected unprefixed fallback, got (%q, %q)", sid, action)
+	}
+	if got := inlineCode("a`b\nc"); got != "`a'b c`" {
+		t.Fatalf("inlineCode unexpected: %q", got)
+	}
+	if got := truncateOutputHead("abcdef", 3); got != "abc\n…" {
+		t.Fatalf("truncateOutputHead unexpected: %q", got)
+	}
+	if !isNotModifiedErr(&bale.APIError{HTTPStatus: 400, Description: "Bad Request: message is not modified"}) {
+		t.Fatalf("expected not modified error detected")
+	}
+	if _, _, _, err := parseTarget("alice@bad host:22"); err == nil {
+		t.Fatalf("expected whitespace in host rejected")
+	}
+}
+
+func TestPendingCredentialWipePathsAndStaleTOFU(t *testing.T) {
+	b, api := newTestBot(t)
+	uid := int64(9000000000077)
+
+	// 1. Detached pendingConnect wiped when attemptConnect fails (e.g. post-TOFU auth failure).
+	pw := []byte("top-secret-password")
+	p := &pendingConnect{
+		Host:       "127.0.0.1",
+		Port:       22,
+		Username:   "root",
+		AuthMethod: "password",
+		Password:   pw,
+		ExpiresAt:  time.Now().Add(time.Minute),
+	}
+	b.attemptConnect(context.Background(), uid, uid, p, "invalid-b64")
+	if string(pw) != strings.Repeat("\x00", len(pw)) {
+		t.Fatalf("expected detached pending password zeroed on connect failure")
+	}
+
+	// 2. Stale tofu:n must not cancel a newer pending connect flow.
+	newPW := []byte("newer-secret")
+	b.stateMu.Lock()
+	b.states[uid] = &userState{
+		step: stepNone,
+		pending: &pendingConnect{
+			Host:      "example.com",
+			Port:      22,
+			Username:  "alice",
+			Password:  newPW,
+			TOFUId:    "newtid",
+			ExpiresAt: time.Now().Add(time.Minute),
+		},
+	}
+	b.stateMu.Unlock()
+
+	b.HandleUpdate(context.Background(), bale.Update{
+		UpdateID: 1,
+		CallbackQuery: &bale.CallbackQuery{
+			ID:      "cb1",
+			From:    bale.User{ID: uid},
+			Message: &bale.Message{MessageID: 10, Chat: bale.Chat{ID: uid, Type: "private"}},
+			Data:    "tofu:n:oldtid",
+		},
+	})
+	b.stateMu.Lock()
+	stillPresent := b.states[uid] != nil && b.states[uid].pending != nil && b.states[uid].pending.TOFUId == "newtid"
+	b.stateMu.Unlock()
+	if !stillPresent {
+		t.Fatalf("stale tofu:n wiped newer pending state")
+	}
+	if len(api.answered) == 0 || api.answered[0].Text != "Prompt expired" {
+		t.Fatalf("expected Prompt expired callback answer, got %+v", api.answered)
+	}
+	b.clearState(uid)
+	if string(newPW) != strings.Repeat("\x00", len(newPW)) {
+		t.Fatalf("expected clearState to zero password")
+	}
+}
+
+func TestAuthEd25519KeepsPendingAndOffersConnectNow(t *testing.T) {
+	b, api := newTestBot(t)
+	uid := int64(9000000000088)
+
+	b.HandleUpdate(context.Background(), bale.Update{
+		UpdateID: 1,
+		Message: &bale.Message{
+			MessageID: 1,
+			From:      &bale.User{ID: uid},
+			Chat:      bale.Chat{ID: uid, Type: "private"},
+			Text:      "/connect root@203.0.113.10:22",
+		},
+	})
+	b.HandleUpdate(context.Background(), bale.Update{
+		UpdateID: 2,
+		CallbackQuery: &bale.CallbackQuery{
+			ID:      "cb2",
+			From:    bale.User{ID: uid},
+			Message: &bale.Message{MessageID: 2, Chat: bale.Chat{ID: uid, Type: "private"}},
+			Data:    "auth:k",
+		},
+	})
+	b.stateMu.Lock()
+	kept := b.states[uid] != nil && b.states[uid].pending != nil && b.states[uid].pending.Host == "203.0.113.10"
+	b.stateMu.Unlock()
+	if !kept {
+		t.Fatalf("expected pending target preserved after initial Ed25519 keygen")
+	}
+	last := api.sent[len(api.sent)-1]
+	if last.ReplyMarkup == nil || last.ReplyMarkup.InlineKeyboard[0][0].CallbackData != "auth:k" {
+		t.Fatalf("expected Connect Now button with auth:k callback, got %+v", last.ReplyMarkup)
+	}
+}
+
+func TestSessionCallbackClosedSessionRejected(t *testing.T) {
+	b, api := newTestBot(t)
+	uid := int64(9000000000099)
+
+	b.HandleUpdate(context.Background(), bale.Update{
+		UpdateID: 1,
+		CallbackQuery: &bale.CallbackQuery{
+			ID:      "cb3",
+			From:    bale.User{ID: uid},
+			Message: &bale.Message{MessageID: 5, Chat: bale.Chat{ID: uid, Type: "private"}},
+			Data:    "s:999:cd:1",
+		},
+	})
+	if len(api.answered) != 1 || api.answered[0].Text != "Session closed" {
+		t.Fatalf("expected Session closed answer, got %+v", api.answered)
+	}
+}

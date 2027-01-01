@@ -83,11 +83,13 @@ func (p *pendingConnect) wipe() {
 }
 
 type userState struct {
-	step    inputStep
-	pending *pendingConnect
+	step            inputStep
+	pending         *pendingConnect
+	uploadSessionID string
 }
 
 type outputCache struct {
+	UserID    int64
 	Command   string
 	Paginated output.Paginated
 	ExitCode  int
@@ -171,6 +173,11 @@ func (b *Bot) reapExpiredStates() {
 			delete(b.states, uid)
 		}
 	}
+	for sid, cached := range b.outputs {
+		if _, err := b.sshMgr.GetSession(cached.UserID, sid); err != nil {
+			delete(b.outputs, sid)
+		}
+	}
 }
 
 func (b *Bot) clearState(userID int64) {
@@ -212,12 +219,23 @@ func (b *Bot) editOrSend(ctx context.Context, userID, chatID, messageID int64, t
 		if err == nil {
 			return messageID, nil
 		}
+		if isNotModifiedErr(err) {
+			return messageID, nil
+		}
 	}
 	sent, err := b.send(ctx, userID, chatID, text, markup)
 	if err != nil {
 		return 0, err
 	}
 	return sent.MessageID, nil
+}
+
+func isNotModifiedErr(err error) bool {
+	var apiErr *bale.APIError
+	if errors.As(err, &apiErr) {
+		return strings.Contains(strings.ToLower(apiErr.Description), "not modified")
+	}
+	return false
 }
 
 func (b *Bot) deleteBestEffort(ctx context.Context, chatID, messageID int64) {
@@ -504,6 +522,14 @@ func (b *Bot) handleKeyUpload(ctx context.Context, userID, chatID int64, doc *ba
 		return
 	}
 	p := st.pending
+	sshx.ZeroBytes(p.Password)
+	p.Password = nil
+	sshx.ZeroBytes(p.RawKey)
+	p.RawKey = nil
+	if p.SignerCleanup != nil {
+		p.SignerCleanup()
+		p.SignerCleanup = nil
+	}
 	p.AuthMethod = "key"
 	p.Signer = signer
 	p.ExpiresAt = time.Now().Add(pendingTTL)
@@ -538,17 +564,28 @@ func (b *Bot) handleKeyPassphrase(ctx context.Context, userID, chatID int64, pas
 	}
 
 	b.stateMu.Lock()
-	if st := b.states[userID]; st != nil && st.pending != nil {
-		st.pending.Signer = signer
-		st.pending.ExpiresAt = time.Now().Add(pendingTTL)
-		st.step = stepNone
+	st = b.states[userID]
+	if st == nil || st.pending != p {
+		b.stateMu.Unlock()
+		p.wipe()
+		return
 	}
+	p.Signer = signer
+	p.ExpiresAt = time.Now().Add(pendingTTL)
+	st.step = stepNone
 	b.stateMu.Unlock()
 
 	b.attemptConnect(ctx, userID, chatID, p, "")
 }
 
 func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendingConnect, confirmedB64 string) {
+	wipePending := true
+	defer func() {
+		if wipePending {
+			p.wipe()
+		}
+	}()
+
 	// Make a working copy of password so Connect can wipe it independently of TOFU retry.
 	var pwCopy []byte
 	if len(p.Password) > 0 {
@@ -572,8 +609,9 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 		// Transfer ownership of SignerCleanup to the active session and wipe local pending state.
 		b.stateMu.Lock()
 		p.SignerCleanup = nil
-		p.wipe()
-		delete(b.states, userID)
+		if st := b.states[userID]; st != nil && st.pending == p {
+			delete(b.states, userID)
+		}
 		b.stateMu.Unlock()
 
 		b.showBrowser(ctx, userID, chatID, sess, sess.CWD(), 0)
@@ -589,19 +627,20 @@ func (b *Bot) attemptConnect(ctx context.Context, userID, chatID int64, p *pendi
 		p.ExpiresAt = time.Now().Add(pendingTTL)
 		b.states[userID] = &userState{step: stepNone, pending: p}
 		b.stateMu.Unlock()
+		wipePending = false
 
 		text, markup := buildTOFUView(tid, unk.HostPort, unk.KeyType, unk.Fingerprint)
 		_, _ = b.send(ctx, userID, chatID, text, markup)
 		return
 	}
 
-	// Any other error: wipe pending credentials immediately.
+	// Any other error: wipe pending credentials immediately (also via defer above for detached p).
 	b.clearState(userID)
 	var mm *sshx.HostKeyMismatchError
 	if errors.As(err, &mm) {
 		_, _ = b.send(ctx, userID, chatID,
 			fmt.Sprintf("*SECURITY ALERT: Host key changed for %s*\nExpected: %s\nReceived: %s\n\nConnection aborted. If you rebuilt this server, run /forgethost %s.",
-				mm.HostPort, mm.ExpectedFingerprint, mm.ActualFingerprint, mm.HostPort),
+				inlineCode(mm.HostPort), inlineCode(mm.ExpectedFingerprint), inlineCode(mm.ActualFingerprint), inlineCode(mm.HostPort)),
 			nil)
 		return
 	}
@@ -692,7 +731,17 @@ func (b *Bot) handleCallback(ctx context.Context, cb *bale.CallbackQuery) {
 		b.answerCB(ctx, cb.ID, "Connecting…", false)
 		b.attemptConnect(ctx, userID, chatID, p, b64)
 	case strings.HasPrefix(data, "tofu:n:"):
-		b.clearState(userID)
+		tid := strings.TrimPrefix(data, "tofu:n:")
+		b.stateMu.Lock()
+		st := b.states[userID]
+		if st == nil || st.pending == nil || st.pending.TOFUId != tid {
+			b.stateMu.Unlock()
+			b.answerCB(ctx, cb.ID, "Prompt expired", true)
+			return
+		}
+		st.pending.wipe()
+		delete(b.states, userID)
+		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "Canceled", false)
 		_, _ = b.editOrSend(ctx, userID, chatID, msgID, "Connection aborted; host key not trusted.", nil)
 	case data == "slist":
@@ -743,9 +792,14 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 		return
 	}
 	if created {
+		b.stateMu.Lock()
+		p.ExpiresAt = time.Now().Add(pendingTTL)
+		b.stateMu.Unlock()
 		text, markup := keygenView(k, true)
-		_, _ = b.send(ctx, userID, chatID, text+"\n\nAdd the key above to your server, then tap Connect again with /connect.", markup)
-		b.clearState(userID)
+		markup.InlineKeyboard = append([][]bale.InlineKeyboardButton{
+			{{Text: "Connect Now (after adding key)", CallbackData: "auth:k", Style: "success"}},
+		}, markup.InlineKeyboard...)
+		_, _ = b.send(ctx, userID, chatID, text+"\n\nAdd the key above to your server, then tap Connect Now.", markup)
 		return
 	}
 
@@ -757,6 +811,12 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 	}
 
 	b.stateMu.Lock()
+	st = b.states[userID]
+	if st == nil || st.pending != p {
+		b.stateMu.Unlock()
+		cleanup()
+		return
+	}
 	p.AuthMethod = "ed25519"
 	p.Signer = signer
 	p.SignerCleanup = cleanup
@@ -766,11 +826,35 @@ func (b *Bot) handleAuthEd25519(ctx context.Context, userID, chatID int64) {
 	b.attemptConnect(ctx, userID, chatID, p, "")
 }
 
-func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery, userID, chatID, msgID int64, data string) {
-	sess, err := b.sshMgr.ActiveSession(userID)
-	if err != nil {
-		b.answerCB(ctx, cb.ID, "Not connected", true)
-		return
+func parseSessionCB(data string) (sessionID, action string) {
+	if strings.HasPrefix(data, "s:") {
+		rest := strings.TrimPrefix(data, "s:")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			return rest[:idx], rest[idx+1:]
+		}
+	}
+	return "", data
+}
+
+func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery, userID, chatID, msgID int64, rawData string) {
+	sid, data := parseSessionCB(rawData)
+	var (
+		sess *sshx.Session
+		err  error
+	)
+	if sid != "" {
+		sess, err = b.sshMgr.GetSession(userID, sid)
+		if err != nil {
+			b.clearSessionCache(sid)
+			b.answerCB(ctx, cb.ID, "Session closed", true)
+			return
+		}
+	} else {
+		sess, err = b.sshMgr.ActiveSession(userID)
+		if err != nil {
+			b.answerCB(ctx, cb.ID, "Not connected", true)
+			return
+		}
 	}
 
 	switch {
@@ -779,7 +863,7 @@ func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery,
 		_ = b.sshMgr.Disconnect(userID, sess.ID)
 		b.clearSessionCache(sess.ID)
 		b.answerCB(ctx, cb.ID, "Disconnected", false)
-		_, _ = b.editOrSend(ctx, userID, chatID, msgID, "Disconnected from "+sess.Target()+". RAM credentials wiped.", nil)
+		_, _ = b.editOrSend(ctx, userID, chatID, msgID, "Disconnected from "+inlineCode(sess.Target())+". RAM credentials wiped.", nil)
 	case data == "ccmd":
 		if sess.CancelRunning() {
 			b.answerCB(ctx, cb.ID, "Stopping command…", false)
@@ -832,13 +916,13 @@ func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery,
 			b.editBrowser(ctx, userID, chatID, msgID, sess, sess.CWD(), sess.Browser.Page())
 			return
 		}
-		_, size, _, err := sess.ReadFile(target, 0)
+		info, err := sess.StatFile(target)
 		if err != nil {
 			b.answerCB(ctx, cb.ID, "Stat failed", true)
 			return
 		}
 		b.answerCB(ctx, cb.ID, "", false)
-		text, markup := fileInfoView(target, tok, size)
+		text, markup := fileInfoView(sess.ID, target, tok, info.Size())
 		_, _ = b.editOrSend(ctx, userID, chatID, msgID, text, markup)
 	case strings.HasPrefix(data, "vw:"):
 		b.handlePreview(ctx, cb.ID, userID, chatID, msgID, sess, strings.TrimPrefix(data, "vw:"))
@@ -846,13 +930,17 @@ func (b *Bot) handleSessionCallback(ctx context.Context, cb *bale.CallbackQuery,
 		b.handleDownload(ctx, cb.ID, userID, chatID, sess, strings.TrimPrefix(data, "dl:"))
 	case data == "upl":
 		b.stateMu.Lock()
+		if old := b.states[userID]; old != nil {
+			old.pending.wipe()
+		}
 		b.states[userID] = &userState{
-			step:    stepAwaitUploadFile,
-			pending: &pendingConnect{ExpiresAt: time.Now().Add(pendingTTL)},
+			step:            stepAwaitUploadFile,
+			pending:         &pendingConnect{ExpiresAt: time.Now().Add(pendingTTL)},
+			uploadSessionID: sess.ID,
 		}
 		b.stateMu.Unlock()
 		b.answerCB(ctx, cb.ID, "", false)
-		_, _ = b.send(ctx, userID, chatID, "Send a file attachment to upload into "+sess.CWD()+", or /cancel.", nil)
+		_, _ = b.send(ctx, userID, chatID, "Send a file attachment to upload into "+inlineCode(sess.CWD())+", or /cancel.", nil)
 	case strings.HasPrefix(data, "opg:"):
 		pg, err := strconv.Atoi(strings.TrimPrefix(data, "opg:"))
 		if err != nil {
@@ -914,12 +1002,12 @@ func (b *Bot) handlePreview(ctx context.Context, cbID string, userID, chatID, ms
 	if truncated {
 		note = "\n(truncated to first 64 KiB)"
 	}
-	text := fmt.Sprintf("*Preview:* `%s`%s\n\n%s", target, note, codeBlock(truncateOutputTail(content, 3400)))
+	text := fmt.Sprintf("*Preview:* %s%s\n\n%s", inlineCode(target), note, codeBlock(truncateOutputHead(content, 3400)))
 	markup := &bale.InlineKeyboardMarkup{
 		InlineKeyboard: [][]bale.InlineKeyboardButton{
 			{
-				{Text: "Download", CallbackData: fmt.Sprintf("dl:%d", tok), Style: "primary"},
-				{Text: "Back to Files", CallbackData: "back"},
+				{Text: "Download", CallbackData: sessCB(sess.ID, fmt.Sprintf("dl:%d", tok)), Style: "primary"},
+				{Text: "Back to Files", CallbackData: sessCB(sess.ID, "back")},
 			},
 		},
 	}
@@ -960,18 +1048,35 @@ func (b *Bot) handleDownload(ctx context.Context, cbID string, userID, chatID in
 		caption += " (redacted)"
 	}
 	b.answerCB(ctx, cbID, "Sending file…", false)
-	_ = b.queue.Do(ctx, userID, func(c context.Context) error {
+	if err := b.queue.Do(ctx, userID, func(c context.Context) error {
 		_, e := b.api.SendDocument(c, chatID, filename, data, caption, nil)
 		return e
-	})
+	}); err != nil {
+		b.logger.Warn("failed to send downloaded file", "user_id", userID, "err", err)
+		_, _ = b.send(ctx, userID, chatID, "Failed to send file to Bale: "+redact.Sanitize(err.Error()), nil)
+	}
 }
 
 func (b *Bot) handleSFTPUpload(ctx context.Context, userID, chatID int64, doc *bale.Document) {
+	b.stateMu.Lock()
+	uploadSID := ""
+	if st := b.states[userID]; st != nil {
+		uploadSID = st.uploadSessionID
+	}
+	b.stateMu.Unlock()
 	defer b.clearState(userID)
 
-	sess, err := b.sshMgr.ActiveSession(userID)
+	var (
+		sess *sshx.Session
+		err  error
+	)
+	if uploadSID != "" {
+		sess, err = b.sshMgr.GetSession(userID, uploadSID)
+	} else {
+		sess, err = b.sshMgr.ActiveSession(userID)
+	}
 	if err != nil {
-		_, _ = b.send(ctx, userID, chatID, "No active SSH session.", nil)
+		_, _ = b.send(ctx, userID, chatID, "Target SSH session is no longer active.", nil)
 		return
 	}
 	if doc.FileSize > b.cfg.MaxUploadBytes {
@@ -1019,7 +1124,7 @@ func (b *Bot) editBrowser(ctx context.Context, userID, chatID, msgID int64, sess
 	if err != nil {
 		_, _ = b.editOrSend(ctx, userID, chatID, msgID, "Directory error: "+redact.Sanitize(err.Error()), &bale.InlineKeyboardMarkup{
 			InlineKeyboard: [][]bale.InlineKeyboardButton{{
-				{Text: "Back to Files", CallbackData: "back"},
+				{Text: "Back to Files", CallbackData: sessCB(sess.ID, "back")},
 			}},
 		})
 		return
@@ -1032,14 +1137,21 @@ func (b *Bot) editBrowser(ctx context.Context, userID, chatID, msgID int64, sess
 }
 
 func (b *Bot) startCommand(userID, chatID int64, sess *sshx.Session, cmd string) {
-	if sess.IsRunning() {
-		_, _ = b.send(b.baseCtx, userID, chatID, "A command is already running on this session. Wait or tap Cancel Command.", nil)
+	cmdCtx, release, err := sess.PrepareExec(b.baseCtx, b.sshMgr.CmdTimeout())
+	if err != nil {
+		if errors.Is(err, sshx.ErrCommandRunning) {
+			_, _ = b.send(b.baseCtx, userID, chatID, "A command is already running on this session. Wait or tap Cancel Command.", nil)
+			return
+		}
+		_, _ = b.send(b.baseCtx, userID, chatID, "Session is no longer active.", nil)
 		return
 	}
 
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
+		defer release()
+
 		initText, initMarkup := runningView(sess, cmd, "")
 		msgID, err := b.editOrSend(b.baseCtx, userID, chatID, sess.CardMessageID(), initText, initMarkup)
 		if err != nil {
@@ -1049,7 +1161,7 @@ func (b *Bot) startCommand(userID, chatID int64, sess *sshx.Session, cmd string)
 		sess.SetCardMessageID(msgID)
 		key := bale.EditKey{ChatID: chatID, MessageID: msgID}
 
-		res, err := b.sshMgr.Exec(b.baseCtx, userID, sess.ID, cmd, func(snap string) {
+		res, err := b.sshMgr.ExecPrepared(cmdCtx, userID, sess.ID, cmd, func(snap string) {
 			text, markup := runningView(sess, cmd, snap)
 			b.queue.ScheduleEdit(key, userID, func(c context.Context) error {
 				_, e := b.api.EditMessageText(c, bale.EditMessageTextRequest{
@@ -1064,14 +1176,15 @@ func (b *Bot) startCommand(userID, chatID int64, sess *sshx.Session, cmd string)
 		if err != nil {
 			_, _ = b.editOrSend(b.baseCtx, userID, chatID, msgID, "Command error: "+redact.Sanitize(err.Error()), &bale.InlineKeyboardMarkup{
 				InlineKeyboard: [][]bale.InlineKeyboardButton{{
-					{Text: "Files", CallbackData: "back", Style: "primary"},
-					{Text: "Disconnect", CallbackData: "disc", Style: "danger"},
+					{Text: "Files", CallbackData: sessCB(sess.ID, "back"), Style: "primary"},
+					{Text: "Disconnect", CallbackData: sessCB(sess.ID, "disc"), Style: "danger"},
 				}},
 			})
 			return
 		}
 
 		cached := &outputCache{
+			UserID:    userID,
 			Command:   cmd,
 			Paginated: output.Paginate(res.Output),
 			ExitCode:  res.ExitCode,
@@ -1096,10 +1209,12 @@ func (b *Bot) startCommand(userID, chatID int64, sess *sshx.Session, cmd string)
 func (b *Bot) sendLogDocument(ctx context.Context, userID, chatID int64, sessionID, fullRedactedText string) {
 	filename := fmt.Sprintf("bale-ssh-%s-%d.log", sessionID, time.Now().Unix())
 	caption := "Full redacted command output"
-	_ = b.queue.Do(ctx, userID, func(c context.Context) error {
+	if err := b.queue.Do(ctx, userID, func(c context.Context) error {
 		_, e := b.api.SendDocument(c, chatID, filename, []byte(fullRedactedText), caption, nil)
 		return e
-	})
+	}); err != nil {
+		b.logger.Warn("failed to send log document", "user_id", userID, "err", err)
+	}
 }
 
 func (b *Bot) clearSessionCache(sessionID string) {
@@ -1152,6 +1267,9 @@ func parseTarget(raw string) (user, host string, port int, err error) {
 	}
 	if host == "" {
 		return "", "", 0, errors.New("host cannot be empty")
+	}
+	if strings.ContainsAny(user, " \t\r\n") || strings.ContainsAny(host, " \t\r\n") {
+		return "", "", 0, errors.New("username and host must not contain whitespace")
 	}
 	return user, host, port, nil
 }
