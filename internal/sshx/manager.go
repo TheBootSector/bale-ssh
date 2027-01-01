@@ -207,7 +207,7 @@ func (s *Session) ReadFile(remotePath string, maxBytes int64) ([]byte, int64, bo
 	if err != nil {
 		return nil, 0, false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
@@ -702,7 +702,7 @@ func (m *Manager) Exec(ctx context.Context, userID int64, sessionID, command str
 	if err != nil {
 		return nil, fmt.Errorf("open ssh session: %w", err)
 	}
-	defer sshSess.Close()
+	defer func() { _ = sshSess.Close() }()
 
 	buf := newCappedBuffer(m.cfg.MaxOutputBytes)
 	sshSess.Stdout = buf
@@ -781,7 +781,7 @@ func resolveRemoteCD(ctx context.Context, client *ssh.Client, cwd, target string
 	if err != nil {
 		return "", err
 	}
-	defer sess.Close()
+	defer func() { _ = sess.Close() }()
 
 	var cmd string
 	if target == "~" || strings.HasPrefix(target, "~/") {

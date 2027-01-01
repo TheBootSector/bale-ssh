@@ -159,7 +159,7 @@ func (c *Client) doJSON(ctx context.Context, hc *http.Client, method string, pay
 	if err != nil {
 		return nil, c.sanitizeErr(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	return c.decodeResponse(method, resp)
 }
@@ -363,7 +363,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, filename string
 	if err != nil {
 		return nil, c.sanitizeErr(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	apiResp, err := c.decodeResponse("sendDocument", resp)
 	if err != nil {
@@ -410,7 +410,7 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string, maxBytes int
 	if err != nil {
 		return nil, c.sanitizeErr(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
 		return nil, &APIError{

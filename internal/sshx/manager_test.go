@@ -62,12 +62,12 @@ func startMockSSHServer(t *testing.T, expectedUser string, expectedPass string, 
 }
 
 func handleMockSSHConn(conn net.Conn, cfg *ssh.ServerConfig) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	sc, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
 		return
 	}
-	defer sc.Close()
+	defer func() { _ = sc.Close() }()
 	go ssh.DiscardRequests(reqs)
 
 	for newCh := range chans {
@@ -80,7 +80,7 @@ func handleMockSSHConn(conn net.Conn, cfg *ssh.ServerConfig) {
 			continue
 		}
 		go func() {
-			defer ch.Close()
+			defer func() { _ = ch.Close() }()
 			for req := range requests {
 				if req.Type == "exec" && len(req.Payload) >= 4 {
 					cmdLen := binary.BigEndian.Uint32(req.Payload[:4])

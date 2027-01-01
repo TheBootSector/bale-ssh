@@ -22,13 +22,13 @@ func TestListDirectorySortPaginateAndTokens(t *testing.T) {
 		_ = server.Serve()
 		_ = server.Close()
 	}()
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	client, err := sftp.NewClientPipe(cr, cw)
 	if err != nil {
 		t.Fatalf("NewClientPipe: %v", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	// Seed directories and files.
 	if err := client.Mkdir("/app"); err != nil {

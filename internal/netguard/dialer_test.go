@@ -122,7 +122,7 @@ func TestDialerBlocksLoopbackDial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	d := NewDialer(true, time.Second)
 	conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
