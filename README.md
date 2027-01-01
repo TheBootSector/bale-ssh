@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.24%2B-0D1117?style=flat&logo=go&logoColor=10B981&labelColor=161B22" alt="Go 1.24+"></a>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.26%2B-0D1117?style=flat&logo=go&logoColor=10B981&labelColor=161B22" alt="Go 1.26+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D1117?style=flat&labelColor=161B22&color=10B981" alt="MIT License"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Model-Zero--Agent-0D1117?style=flat&labelColor=161B22&color=30363D" alt="Zero-Agent"></a>
   <a href="README.fa.md"><img src="https://img.shields.io/badge/Docs-%D9%81%D8%A7%D8%B1%D8%B3%DB%8C-0D1117?style=flat&labelColor=161B22&color=10B981" alt="نسخه فارسی"></a>
@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="#architecture">Architecture</a> &middot;
+  <a href="#quick-start">Quick start</a> &middot;
   <a href="#how-it-works">How it works</a> &middot;
   <a href="#security-model">Security</a> &middot;
   <a href="#roadmap">Roadmap</a> &middot;
@@ -39,6 +40,23 @@ Bale's Bot API (`tapi.bale.ai`) imposes strict constraints that break naive Tele
 - **Inline SFTP file browser:** Directory navigation, upload/download, sorting, and pagination using compact session-scoped opaque tokens (`cd:3`, `dl:7`, `pg:2`) that never exceed the 64-byte callback cap.
 - **4,096-char output pipeline:** Strips ANSI escape sequences, debounces `editMessageText` updates (`>= 1.2s`), paginates long outputs, and attaches full `.log` files automatically via `sendDocument`.
 - **Clean chat state:** Updates the active session card in place and performs best-effort `deleteMessage` cleanup on transient command messages.
+
+## Quick start
+
+```bash
+cp .env.example .env
+# Set BALE_BOT_TOKEN in .env (from @botfather on Bale)
+make test
+make build
+./bale-ssh
+```
+
+Or build the static container image:
+
+```bash
+docker build -t bale-ssh .
+docker run --rm --env-file .env bale-ssh
+```
 
 ## How it works
 
@@ -71,13 +89,14 @@ Full threat model and disclosure policy live in [SECURITY.md](SECURITY.md). Arch
 
 ## Roadmap
 
-- **Phase 1 — Spec & Live API Verification** *(current)*
+- **Phase 1 — Spec & Live API Verification** *(done)*
   - [x] Multi-tenant architecture, threat model, and repository baseline
-  - [ ] Live probes against `tapi.bale.ai` (`deleteMessage` on user messages, monospace rendering, inline button caps, channel relay behavior)
-- **Phase 2 — Core Gateway MVP (Go)**
-  - [ ] Typed Bale client (`PROXY_URL`, `429` cooldown queue, Long Polling + Webhook)
-  - [ ] Multi-tenant SSH/SFTP engine (anti-SSRF dialer, `Ed25519` key onboarding, per-user TOFU `known_hosts`, RE2 redactor)
-  - [ ] Inline file browser with pagination, sorting, and 4,096-char output manager
+  - [x] Live probes against `tapi.bale.ai` (`deleteMessage` on bot & user messages, `*bold*` / monospace / fenced code rendering, `copy_text` + `style` buttons, `editMessageText` stub response, `4096`-char limit, `sendDocument` / `getFile` round-trip)
+  - [ ] Live channel relay probe (for Phase 3 encrypted transport)
+- **Phase 2 — Core Gateway MVP (Go)** *(done)*
+  - [x] Typed Bale client (`PROXY_URL`, `429` cooldown queue, Long Polling + Webhook)
+  - [x] Multi-tenant SSH/SFTP engine (anti-SSRF dialer, `Ed25519` key onboarding, per-user TOFU `known_hosts`, RE2 redactor)
+  - [x] Inline file browser with pagination, sorting, and 4,096-char output manager
 - **Phase 3 — Interactive Terminal & Encrypted Relay**
   - [ ] Optional Bale Mini App (`xterm.js` + `wss://`, authenticated via `Bale.WebApp.initData` HMAC-SHA256) for full TUI apps (`vim`, `htop`)
   - [ ] Application-layer encrypted Bale relay (`AES-256-GCM`) for JSON / LLM function-calling transport

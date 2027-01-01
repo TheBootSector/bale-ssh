@@ -9,7 +9,7 @@
 <p align="center">
   <a href="README.md"><img src="https://img.shields.io/badge/Docs-English-0D1117?style=flat&labelColor=161B22&color=10B981" alt="English README"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D1117?style=flat&labelColor=161B22&color=30363D" alt="MIT License"></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Go-1.24%2B-0D1117?style=flat&logo=go&logoColor=10B981&labelColor=161B22" alt="Go 1.24+"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Go-1.26%2B-0D1117?style=flat&logo=go&logoColor=10B981&labelColor=161B22" alt="Go 1.26+"></a>
 </p>
 
 ---
@@ -47,13 +47,14 @@ API رسمی بله (`tapi.bale.ai`) محدودیت‌های خاصی دارد �
 
 ## نقشه راه
 
-- **فاز ۱ — معماری و تست زنده‌ی API بله** *(فاز فعلی)*
+- **فاز ۱ — معماری و تست زنده‌ی API بله** *(انجام‌شده)*
   - [x] طراحی معماری Multi-Tenant، مدل تهدید و ساختار پایه ریپازیتوری
-  - [ ] تست زنده‌ی ۴ مورد کلیدی روی `tapi.bale.ai` (`deleteMessage` روی پیام کاربر، رندر monospace، سقف دکمه‌های شیشه‌ای، رفتار کانال)
-- **فاز ۲ — هسته‌ی MVP با Go**
-  - [ ] کلاینت بله با صف `429`، `PROXY_URL` و Long Polling / Webhook
-  - [ ] موتور SSH/SFTP چندکاربره با Dialer ضد-SSRF، کلید `Ed25519`، `known_hosts` و فیلتر RE2
-  - [ ] فایل‌منیجر شیشه‌ای با صفحه‌بندی، مرتب‌سازی و مدیریت ۴۰۹۶ کاراکتر
+  - [x] تست زنده‌ی `tapi.bale.ai` (`deleteMessage` روی پیام ربات و کاربر، رندر `*bold*` و monospace، دکمه‌های `copy_text` و `style`، پاسخ stub برای `editMessageText`، سقف ۴۰۹۶ کاراکتر و رفت‌وبرگشت `sendDocument`/`getFile`)
+  - [ ] تست زنده‌ی رفتار کانال برای رله‌ی رمزنگاری‌شده‌ی فاز ۳
+- **فاز ۲ — هسته‌ی MVP با Go** *(انجام‌شده)*
+  - [x] کلاینت بله با صف `429`، `PROXY_URL` و Long Polling / Webhook
+  - [x] موتور SSH/SFTP چندکاربره با Dialer ضد-SSRF، کلید `Ed25519`، `known_hosts` و فیلتر RE2
+  - [x] فایل‌منیجر شیشه‌ای با صفحه‌بندی، مرتب‌سازی و مدیریت ۴۰۹۶ کاراکتر
 - **فاز ۳ — ترمینال تعاملی و رله‌ی رمزنگاری‌شده**
   - [ ] مینی‌اپ اختیاری بله (`xterm.js` + `wss://` با احراز هویت `Bale.WebApp.initData`) برای `vim` و `htop`
   - [ ] پروتکل رله‌ی رمزنگاری‌شده (`AES-256-GCM`) برای انتقال امن پیام‌های JSON و LLM Function Calling

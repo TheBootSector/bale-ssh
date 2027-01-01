@@ -4,7 +4,7 @@ This repository is maintained under **TheBootSector** (`github.com/TheBootSector
 **Core Product Model:** A **Multi-Tenant Public SSH Gateway Bot** for Bale Messenger (hosted centrally so any Bale user can SSH/SFTP into any of their own servers without installing an agent, while remaining 100% self-hostable).
 
 ## 1. Tech Stack & Dependency Rules
-- **Language:** Go (`>= 1.24`), built as a single static binary (`CGO_ENABLED=0`).
+- **Language:** Go (`>= 1.26`), built as a single static binary (`CGO_ENABLED=0`).
 - **SSH/SFTP:** Pin `golang.org/x/crypto >= v0.52.0` (fixes May 2026 SSH CVEs) + `github.com/pkg/sftp`.
 - **Bale Client:** Thin, typed `net/http` client targeting `https://tapi.bale.ai/bot<token>/`. Support Long Polling (default), optional Webhook (high-entropy random path, no bot token in URL), `PROXY_URL` (`socks5://` / `http://`), and IPv4 + HTTP/1.1 transport tuning.
 
